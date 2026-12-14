@@ -1,9 +1,11 @@
 #!/bin/bash
 # =============================================================================
-# Google ML Kit arm64 iOS 模拟器适配构建脚本
+# Google ML Kit arm64 iOS 模拟器 / Mac Catalyst 适配构建脚本
 # =============================================================================
-# 功能：将 MLKit framework 改造为 xcframework，同时支持 arm64 真机 + arm64/x86_64 模拟器
-# 原理：修改 Mach-O 的 LC_BUILD_VERSION platform 字段（IOS -> IOSSIMULATOR）
+# 功能：将 MLKit framework 改造为 xcframework，同时支持
+#       arm64 真机 + arm64/x86_64 模拟器 + arm64/x86_64 Mac Catalyst
+# 原理：修改 Mach-O 的 LC_BUILD_VERSION platform 字段
+#       （IOS=2 → IOSSIMULATOR=7 / MACCATALYST=6）
 # 兼容：Intel Mac（vtool）和 arm64 Mac（python3 fallback）
 # =============================================================================
 
@@ -11,7 +13,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BUILD_DIR="${SCRIPT_DIR}/LocalPods"
-SIM_PLATFORM=7   # PLATFORM_IOSSIMULATOR
+DEVICE_PLATFORM=2    # PLATFORM_IOS
+CATALYST_PLATFORM=6  # PLATFORM_MACCATALYST
+SIM_PLATFORM=7       # PLATFORM_IOSSIMULATOR
 MIN_IOS="15.5"
 DEBUG="${DEBUG:-0}"
 
@@ -19,7 +23,7 @@ GENERATE_SPECS="${GENERATE_SPECS:-1}"
 SPECS_DIR="${SPECS_DIR:-${SCRIPT_DIR}/Specs}"
 GITHUB_USER="${GITHUB_USER:-iwater}"
 GITHUB_REPO="${GITHUB_REPO:-google-mlkit-ios-arm64-simulator}"
-GITHUB_TAG="${GITHUB_TAG:-v1.0.1}"
+GITHUB_TAG="${GITHUB_TAG:-v1.0.2}"
 
 PACK_RELEASES="${PACK_RELEASES:-1}"
 RELEASES_DIR="${RELEASES_DIR:-${SCRIPT_DIR}/Releases}"
@@ -143,9 +147,10 @@ sys.exit(0)
 
 # =============================================================================
 # Patch ar archive：逐个提取 .o -> patch -> 重新打包
+# 用法：patch_archive <archive> <output> <platform> <arch>
 # =============================================================================
-patch_arm64_archive() {
-  local archive="$1" output="$2"
+patch_archive() {
+  local archive="$1" output="$2" platform="$3" arch="$4"
   local work_dir="${archive}.workdir"
   rm -rf "$work_dir"
   mkdir -p "$work_dir"
@@ -178,7 +183,7 @@ patch_arm64_archive() {
     fi
 
     if $is_macho; then
-      if patch_platform "$obj" "$obj" "$SIM_PLATFORM" "arm64"; then
+      if patch_platform "$obj" "$obj" "$platform" "$arch"; then
         patched=$((patched + 1))
       else
         failed=$((failed + 1))
@@ -190,11 +195,24 @@ patch_arm64_archive() {
   libtool -static -no_warning_for_no_symbols -o "$output" *.o
   cd "$SCRIPT_DIR"
   rm -rf "$work_dir"
-  log "  patched $patched objects ($failed failed)"
+  log "  patched $patched objects to platform $platform ($failed failed)"
+}
+
+# 按二进制形态把某个 mach-o / archive 切片 patch 到指定 platform
+# 用法：patch_slice <input> <output> <platform> <arch>
+patch_slice() {
+  local input="$1" output="$2" platform="$3" arch="$4"
+  local slice_type
+  slice_type=$(file -b "$input")
+  if echo "$slice_type" | grep -q "ar archive"; then
+    patch_archive "$input" "$output" "$platform" "$arch"
+  else
+    patch_platform "$input" "$output" "$platform" "$arch"
+  fi
 }
 
 # =============================================================================
-# 构建 xcframework
+# 构建 xcframework（device + simulator + maccatalyst）
 # =============================================================================
 build_xcframework() {
   local name="$1"
@@ -212,17 +230,22 @@ build_xcframework() {
 
   local work="${BUILD_DIR}/.xcwork_${name}"
   rm -rf "$work"
-  mkdir -p "$work/device" "$work/sim_arm64" "$work/sim_x86"
+  mkdir -p "$work/device" "$work/sim_arm64" "$work/sim_x86" "$work/catalyst_arm64" "$work/catalyst_x86"
 
   cp -R "$fw_dir" "$work/device/${name}.framework"
   cp -R "$fw_dir" "$work/sim_arm64/${name}.framework"
   cp -R "$fw_dir" "$work/sim_x86/${name}.framework"
+  cp -R "$fw_dir" "$work/catalyst_arm64/${name}.framework"
+  cp -R "$fw_dir" "$work/catalyst_x86/${name}.framework"
 
   local device_binary="$work/device/${name}.framework/${name}"
   local sim_arm64_binary="$work/sim_arm64/${name}.framework/${name}"
   local sim_x86_binary="$work/sim_x86/${name}.framework/${name}"
+  local catalyst_arm64_binary="$work/catalyst_arm64/${name}.framework/${name}"
+  local catalyst_x86_binary="$work/catalyst_x86/${name}.framework/${name}"
 
   local build_device=false build_sim_arm64=false build_sim_x86=false
+  local build_catalyst_arm64=false build_catalyst_x86=false
 
   if echo "$file_type" | grep -q "universal"; then
     log "  $name: fat binary"
@@ -236,47 +259,40 @@ build_xcframework() {
     has_platform=$(otool -l "$tmp_arm64" | grep -c "LC_BUILD_VERSION\|LC_VERSION_MIN" || true)
 
     if [[ "$has_platform" -gt 0 ]]; then
-      # 有 platform info
+      # 有 platform info：原始 arm64 已是真机切片
       cp "$tmp_arm64" "$device_binary"
       build_device=true
-
-      local tmp_type
-      tmp_type=$(file -b "$tmp_arm64")
-      if echo "$tmp_type" | grep -q "ar archive"; then
-        patch_arm64_archive "$tmp_arm64" "$sim_arm64_binary"
-      else
-        patch_platform "$tmp_arm64" "$sim_arm64_binary" "$SIM_PLATFORM" "arm64"
-      fi
-      # 验证 sim arm64 是否 patch 成功
-      if [[ -f "$sim_arm64_binary" ]]; then
-        build_sim_arm64=true
-      else
-        log "  $name: sim arm64 patch failed, falling back to copy"
-        cp "$tmp_arm64" "$sim_arm64_binary"
-        build_sim_arm64=true
-      fi
-
-      cp "$tmp_x86" "$sim_x86_binary"
-      build_sim_x86=true
     else
-      # 无 platform info：device 和 sim 都需要 patch
-      local tmp_type
-      tmp_type=$(file -b "$tmp_arm64")
-      if echo "$tmp_type" | grep -q "ar archive"; then
-        # ar archive: device 也需要 patch 每个 .o
-        patch_arm64_archive "$tmp_arm64" "$device_binary"
-        cp "$device_binary" "$sim_arm64_binary"
-        patch_arm64_archive "$tmp_arm64" "$sim_arm64_binary"
-      else
-        # 纯 Mach-O: device 加 platform=2, sim 加 platform=7
-        patch_platform "$tmp_arm64" "$device_binary" 2 "arm64" || cp "$tmp_arm64" "$device_binary"
-        patch_platform "$tmp_arm64" "$sim_arm64_binary" "$SIM_PLATFORM" "arm64" || cp "$tmp_arm64" "$sim_arm64_binary"
-      fi
+      # 无 platform info（如 MLKitTextRecognitionCommon 的单 object）：device 需插入 platform=2
+      patch_platform "$tmp_arm64" "$device_binary" "$DEVICE_PLATFORM" "arm64" || cp "$tmp_arm64" "$device_binary"
       build_device=true
-      build_sim_arm64=true
+    fi
 
-      cp "$tmp_x86" "$sim_x86_binary"
-      build_sim_x86=true
+    # 模拟器 arm64：platform -> 7
+    if patch_slice "$tmp_arm64" "$sim_arm64_binary" "$SIM_PLATFORM" "arm64"; then
+      build_sim_arm64=true
+    else
+      log "  $name: sim arm64 patch failed, falling back to copy"
+      cp "$tmp_arm64" "$sim_arm64_binary"
+      build_sim_arm64=true
+    fi
+
+    # 模拟器 x86_64：原始切片已是 platform=7，保持原样
+    cp "$tmp_x86" "$sim_x86_binary"
+    build_sim_x86=true
+
+    # Mac Catalyst arm64：与模拟器 arm64 同一份 arm64 二进制，platform -> 6
+    if patch_slice "$tmp_arm64" "$catalyst_arm64_binary" "$CATALYST_PLATFORM" "arm64"; then
+      build_catalyst_arm64=true
+    else
+      log "  $name: catalyst arm64 patch failed, skipping catalyst slice"
+    fi
+
+    # Mac Catalyst x86_64：原始 x86_64 模拟器切片 platform=7 -> 6
+    if patch_slice "$tmp_x86" "$catalyst_x86_binary" "$CATALYST_PLATFORM" "x86_64"; then
+      build_catalyst_x86=true
+    else
+      log "  $name: catalyst x86_64 patch failed, skipping x86_64 catalyst slice"
     fi
 
     rm -f "$tmp_arm64" "$tmp_x86"
@@ -289,15 +305,28 @@ build_xcframework() {
       log "  $name: single arm64 Mach-O"
       cp "$original" "$device_binary"
       build_device=true
-      patch_platform "$original" "$sim_arm64_binary" "$SIM_PLATFORM" "arm64" || \
+      if patch_slice "$original" "$sim_arm64_binary" "$SIM_PLATFORM" "arm64"; then
+        build_sim_arm64=true
+      else
         cp "$original" "$sim_arm64_binary"
-      build_sim_arm64=true
+        build_sim_arm64=true
+      fi
+      if patch_slice "$original" "$catalyst_arm64_binary" "$CATALYST_PLATFORM" "arm64"; then
+        build_catalyst_arm64=true
+      else
+        log "  $name: catalyst arm64 patch failed, skipping catalyst slice"
+      fi
     else
       log "  $name: single $arch Mach-O"
       cp "$original" "$device_binary"
       build_device=true
       cp "$original" "$sim_x86_binary"
       build_sim_x86=true
+      if patch_slice "$original" "$catalyst_x86_binary" "$CATALYST_PLATFORM" "x86_64"; then
+        build_catalyst_x86=true
+      else
+        log "  $name: catalyst x86_64 patch failed, skipping x86_64 catalyst slice"
+      fi
     fi
   fi
 
@@ -311,14 +340,26 @@ build_xcframework() {
     build_sim_x86=false
   fi
 
+  # 合并 Catalyst 架构
+  if $build_catalyst_arm64 && $build_catalyst_x86; then
+    log "  $name: merging catalyst arm64 + x86_64"
+    lipo -create "$catalyst_arm64_binary" "$catalyst_x86_binary" -output "${catalyst_arm64_binary}.fat"
+    mv "${catalyst_arm64_binary}.fat" "$catalyst_arm64_binary"
+    rm -f "$catalyst_x86_binary"
+    rm -rf "$work/catalyst_x86"
+    build_catalyst_x86=false
+  fi
+
   # 创建 xcframework
   local xcfw="${BUILD_DIR}/${name}/${name}.xcframework"
   rm -rf "$xcfw"
 
   local cmd="xcodebuild -create-xcframework"
-  $build_device   && cmd+=" -framework $work/device/${name}.framework"
-  $build_sim_arm64 && cmd+=" -framework $work/sim_arm64/${name}.framework"
-  $build_sim_x86  && cmd+=" -framework $work/sim_x86/${name}.framework"
+  $build_device           && cmd+=" -framework $work/device/${name}.framework"
+  $build_sim_arm64        && cmd+=" -framework $work/sim_arm64/${name}.framework"
+  $build_sim_x86          && cmd+=" -framework $work/sim_x86/${name}.framework"
+  $build_catalyst_arm64   && cmd+=" -framework $work/catalyst_arm64/${name}.framework"
+  $build_catalyst_x86     && cmd+=" -framework $work/catalyst_x86/${name}.framework"
   cmd+=" -output $xcfw"
 
   eval "$cmd" 2>&1
@@ -339,7 +380,7 @@ generate_podspec() {
       echo "Pod::Spec.new do |s|"
       echo "  s.name         = \"MLKitAbseilStubs\""
       echo "  s.version      = \"${version}\""
-      echo "  s.summary      = \"Abseil Stubs for arm64 simulator\""
+      echo "  s.summary      = \"Abseil Stubs for arm64 simulator / Mac Catalyst\""
       echo "  s.homepage     = \"https://developers.google.com/ml-kit/guides\""
       echo "  s.license      = { :type => \"Copyright\", :text => \"Copyright 2025 Google LLC\" }"
       echo "  s.author       = { \"Google\" => \"cocoapods@google.com\" }"
@@ -360,6 +401,8 @@ generate_podspec() {
     MLKitVision)                fw_list="Accelerate AVFoundation CoreGraphics CoreMedia CoreVideo Foundation UIKit" ;;
     MLKitTextRecognitionCommon) fw_list="Accelerate AVFoundation CoreGraphics CoreImage CoreLocation CoreMedia CoreVideo Foundation UIKit"; lib_list="c++" ;;
     MLKitTextRecognition | MLKitTextRecognitionChinese | MLKitTextRecognitionDevanagari | MLKitTextRecognitionJapanese | MLKitTextRecognitionKorean)       fw_list="Accelerate AVFoundation CoreGraphics CoreImage CoreMedia CoreVideo Foundation UIKit"; lib_list="c++" ;;
+    MLKitMDD)                   fw_list="Foundation Network"; lib_list="c++" ;;
+    MLKitDigitalInkRecognition) fw_list="Foundation Network"; lib_list="c++ z" ;;
   esac
 
   local res_bundle_name=""
@@ -369,13 +412,14 @@ generate_podspec() {
     MLKitTextRecognitionDevanagari)  res_bundle_name="DevanagariOCRResources" ;;
     MLKitTextRecognitionJapanese)    res_bundle_name="JapaneseOCRResources" ;;
     MLKitTextRecognitionKorean)      res_bundle_name="KoreanOCRResources" ;;
+    MLKitDigitalInkRecognition)     res_bundle_name="MLKitDigitalInkRecognition_resource" ;;
   esac
 
   {
     echo "Pod::Spec.new do |s|"
     echo "  s.name         = \"${name}\""
     echo "  s.version      = \"${version}\""
-    echo "  s.summary      = \"${name} - patched for arm64 simulator\""
+    echo "  s.summary      = \"${name} - patched for arm64 simulator & Mac Catalyst\""
     echo "  s.homepage     = \"https://developers.google.com/ml-kit/guides\""
     echo "  s.license      = { :type => \"Copyright\", :text => \"Copyright 2025 Google LLC\" }"
     echo "  s.author       = { \"Google\" => \"cocoapods@google.com\" }"
@@ -383,7 +427,7 @@ generate_podspec() {
     echo "  s.swift_version = \"5.7\""
     echo "  s.source       = { :path => \".\" }"
     echo "  s.vendored_frameworks = \"${name}.xcframework\""
-    [[ -n "$res_bundle_name" && -d "${pod_dir}/Resources" ]] && echo "  s.resource_bundles = { \"${res_bundle_name}\" => [\"Resources/${res_bundle_name}/**\"] }"
+    [[ -n "$res_bundle_name" && -d "${pod_dir}/Resources/${res_bundle_name}.bundle" ]] && echo "  s.resources = [\"Resources/${res_bundle_name}.bundle\"]"
     [[ -n "$fw_list" ]] && echo "  s.frameworks = [$(echo "$fw_list" | sed 's/[^ ]*/"&"/g' | sed 's/ /, /g')]"
     [[ -n "$lib_list" ]] && echo "  s.libraries  = [$(echo "$lib_list" | sed 's/[^ ]*/"&"/g' | sed 's/ /, /g')]"
     case "$name" in
@@ -412,6 +456,14 @@ generate_podspec() {
         echo "  s.dependency 'MLKitTextRecognitionCommon', '6.0.0'"
         echo "  s.dependency 'MLKitVision', '10.0.0'"
         ;;
+      MLKitMDD)
+        echo "  s.dependency 'MLKitCommon', '14.0.0'"
+        ;;
+      MLKitDigitalInkRecognition)
+        echo "  s.dependency 'MLKitCommon', '14.0.0'"
+        echo "  s.dependency 'MLKitMDD', '10.0.0'"
+        echo "  s.dependency 'SSZipArchive', '>= 2.5.5', '< 3.0'"
+        ;;
     esac
     echo "end"
   } > "${pod_dir}/${name}.podspec"
@@ -428,7 +480,7 @@ generate_spec_repo_podspec() {
       echo "Pod::Spec.new do |s|"
       echo "  s.name         = \"MLKitAbseilStubs\""
       echo "  s.version      = \"${version}\""
-      echo "  s.summary      = \"Abseil Stubs for arm64 simulator\""
+      echo "  s.summary      = \"Abseil Stubs for arm64 simulator / Mac Catalyst\""
       echo "  s.homepage     = \"https://developers.google.com/ml-kit/guides\""
       echo "  s.license      = { :type => \"Copyright\", :text => \"Copyright 2025 Google LLC\" }"
       echo "  s.author       = { \"Google\" => \"cocoapods@google.com\" }"
@@ -451,6 +503,8 @@ generate_spec_repo_podspec() {
     MLKitVision)                fw_list="Accelerate AVFoundation CoreGraphics CoreMedia CoreVideo Foundation UIKit" ;;
     MLKitTextRecognitionCommon) fw_list="Accelerate AVFoundation CoreGraphics CoreImage CoreLocation CoreMedia CoreVideo Foundation UIKit"; lib_list="c++" ;;
     MLKitTextRecognition | MLKitTextRecognitionChinese | MLKitTextRecognitionDevanagari | MLKitTextRecognitionJapanese | MLKitTextRecognitionKorean)       fw_list="Accelerate AVFoundation CoreGraphics CoreImage CoreMedia CoreVideo Foundation UIKit"; lib_list="c++" ;;
+    MLKitMDD)                   fw_list="Foundation Network"; lib_list="c++" ;;
+    MLKitDigitalInkRecognition) fw_list="Foundation Network"; lib_list="c++ z" ;;
   esac
 
   local res_bundle_name=""
@@ -460,13 +514,14 @@ generate_spec_repo_podspec() {
     MLKitTextRecognitionDevanagari)  res_bundle_name="DevanagariOCRResources" ;;
     MLKitTextRecognitionJapanese)    res_bundle_name="JapaneseOCRResources" ;;
     MLKitTextRecognitionKorean)      res_bundle_name="KoreanOCRResources" ;;
+    MLKitDigitalInkRecognition)     res_bundle_name="MLKitDigitalInkRecognition_resource" ;;
   esac
 
   {
     echo "Pod::Spec.new do |s|"
     echo "  s.name         = \"${name}\""
     echo "  s.version      = \"${version}\""
-    echo "  s.summary      = \"${name} - patched for arm64 simulator\""
+    echo "  s.summary      = \"${name} - patched for arm64 simulator & Mac Catalyst\""
     echo "  s.homepage     = \"https://developers.google.com/ml-kit/guides\""
     echo "  s.license      = { :type => \"Copyright\", :text => \"Copyright 2025 Google LLC\" }"
     echo "  s.author       = { \"Google\" => \"cocoapods@google.com\" }"
@@ -474,7 +529,7 @@ generate_spec_repo_podspec() {
     echo "  s.swift_version = \"5.7\""
     echo "  s.source       = { :http => \"https://github.com/${GITHUB_USER}/${GITHUB_REPO}/releases/download/${GITHUB_TAG}/${name}.xcframework.zip\" }"
     echo "  s.vendored_frameworks = \"${name}.xcframework\""
-    [[ -n "$res_bundle_name" ]] && echo "  s.resource_bundles = { \"${res_bundle_name}\" => [\"Resources/${res_bundle_name}/**\"] }"
+    [[ -n "$res_bundle_name" ]] && echo "  s.resources = [\"Resources/${res_bundle_name}.bundle\"]"
     [[ -n "$fw_list" ]] && echo "  s.frameworks = [$(echo "$fw_list" | sed 's/[^ ]*/"&"/g' | sed 's/ /, /g')]"
     [[ -n "$lib_list" ]] && echo "  s.libraries  = [$(echo "$lib_list" | sed 's/[^ ]*/"&"/g' | sed 's/ /, /g')]"
     case "$name" in
@@ -502,6 +557,14 @@ generate_spec_repo_podspec() {
         echo "  s.dependency 'MLKitCommon', '14.0.0'"
         echo "  s.dependency 'MLKitTextRecognitionCommon', '6.0.0'"
         echo "  s.dependency 'MLKitVision', '10.0.0'"
+        ;;
+      MLKitMDD)
+        echo "  s.dependency 'MLKitCommon', '14.0.0'"
+        ;;
+      MLKitDigitalInkRecognition)
+        echo "  s.dependency 'MLKitCommon', '14.0.0'"
+        echo "  s.dependency 'MLKitMDD', '10.0.0'"
+        echo "  s.dependency 'SSZipArchive', '>= 2.5.5', '< 3.0'"
         ;;
     esac
     echo "end"
@@ -538,6 +601,30 @@ download_and_extract() {
   rm -f "${BUILD_DIR}/.tmp_${name}.tar.gz"
 }
 
+# =============================================================================
+# 资源包目录改名：Resources/LatinOCRResources -> Resources/LatinOCRResources.bundle
+# =============================================================================
+# MLKit 期望的模型资源是 iOS 风格的扁平 .bundle（文件在 bundle 根目录）。
+# 如果继续用 CocoaPods 的 resource_bundles，Catalyst 构建会把 bundle 编成
+# macOS 风格（Contents/Resources/...），MLKit 引擎找不到模型文件。
+# 改为 podspec 里用 s.resources 直接拷贝这个扁平目录，iOS / 模拟器 / Catalyst 布局一致。
+# =============================================================================
+prepare_resource_bundles() {
+  log "--- Prepare Resource Bundles ---"
+  local pair pod bundle res_dir
+  for pair in "MLKitTextRecognition:LatinOCRResources" "MLKitTextRecognitionChinese:ChineseOCRResources" "MLKitTextRecognitionDevanagari:DevanagariOCRResources" "MLKitTextRecognitionJapanese:JapaneseOCRResources" "MLKitTextRecognitionKorean:KoreanOCRResources" "MLKitDigitalInkRecognition:MLKitDigitalInkRecognition_resource"; do
+    pod="${pair%%:*}"
+    bundle="${pair##*:}"
+    res_dir="${BUILD_DIR}/${pod}/Resources"
+    if [[ -d "${res_dir}/${bundle}" && ! -d "${res_dir}/${bundle}.bundle" ]]; then
+      mv "${res_dir}/${bundle}" "${res_dir}/${bundle}.bundle"
+      log "  ${pod}: Resources/${bundle} -> Resources/${bundle}.bundle"
+    elif [[ -d "${res_dir}/${bundle}.bundle" ]]; then
+      log "  ${pod}: Resources/${bundle}.bundle exists"
+    fi
+  done
+}
+
 main() {
   log "=== MLKit XCFramework Builder ==="
   mkdir -p "$BUILD_DIR"
@@ -550,13 +637,15 @@ main() {
   cat > "${BUILD_DIR}/MLKitAbseilStubs/AbseilStubs.mm" <<'EOF'
 #import <TargetConditionals.h>
 
-#if TARGET_OS_SIMULATOR && defined(__arm64__)
+#if (TARGET_OS_SIMULATOR && defined(__arm64__)) || TARGET_OS_MACCATALYST
 
 #import <Foundation/Foundation.h>
 #import <os/log.h>
 #import <string>
 #include <stdarg.h>
 
+#if !TARGET_OS_MACCATALYST
+// Catalyst 的 GoogleUtilities 自带 GULOSLogBasic/GULOSLogError 实现，不重复定义
 extern "C" {
 
 void GULOSLogBasic(int level, const char *tag, const char *format, ...) {
@@ -576,6 +665,7 @@ void GULOSLogError(const char *format, ...) {
 }
 
 } // extern "C"
+#endif // !TARGET_OS_MACCATALYST
 
 namespace MLKITx_absl {
 
@@ -665,6 +755,70 @@ void ClearLogBacktraceLocation() {}
 }
 
 #endif
+
+// =============================================================================
+// Mac Catalyst 适配（arm64 与 x86_64 都编译）
+// =============================================================================
+#if TARGET_OS_MACCATALYST
+#import <Foundation/Foundation.h>
+#import <CoreVideo/CoreVideo.h>
+#import <objc/runtime.h>
+
+// OpenGL ES 链接期桩：Mac Catalyst 的 SDK 里没有 OpenGLES 的链接存根，
+// 而 MLKitTextRecognitionCommon 的预编译产物仍引用 CVOpenGLESTextureCache* / EAGLContext。
+// 这里提供桩实现，返回“不支持”，真正用到 GL 的路径会走失败回退，OCR 不使用 GL。
+// 类名用 EAGLContextStub + 符号别名，避免与运行时已加载的 OpenGLES.framework 里的 EAGLContext 重名。
+@interface EAGLContextStub : NSObject
+@end
+@implementation EAGLContextStub
+@end
+__asm__(
+    ".globl _OBJC_CLASS_$_EAGLContext\n"
+    ".set _OBJC_CLASS_$_EAGLContext, _OBJC_CLASS_$_EAGLContextStub\n"
+);
+
+extern "C" {
+CVReturn CVOpenGLESTextureCacheCreate(CFAllocatorRef allocator, CFDictionaryRef cacheAttributes, void *eaglContext, CFDictionaryRef textureAttributes, void **cacheOut) {
+    if (cacheOut) *cacheOut = NULL;
+    return kCVReturnUnsupported;
+}
+CVReturn CVOpenGLESTextureCacheCreateTextureFromImage(CFAllocatorRef allocator, void *textureCache, CVImageBufferRef sourceImage, CFDictionaryRef textureAttributes, uint32_t target, int32_t internalFormat, int32_t width, int32_t height, uint32_t format, uint32_t type, size_t planeIndex, void **textureOut) {
+    if (textureOut) *textureOut = NULL;
+    return kCVReturnUnsupported;
+}
+CVReturn CVOpenGLESTextureCacheFlush(void *textureCache, uint64_t options) { return kCVReturnUnsupported; }
+uint32_t CVOpenGLESTextureGetName(void *texture) { return 0; }
+uint32_t CVOpenGLESTextureGetTarget(void *texture) { return 0; }
+}
+
+// 资源路径适配：MLKit 用 [[NSBundle bundleForClass:MLKTextRecognizer] bundleURL] 拼
+// <bundle>/XXXResources.bundle。iOS 扁平 bundle 里资源就在 .app 根下；Mac Catalyst 的
+// 资源在 Contents/Resources 下，拼出的路径不存在（"Invalid model path."）。
+// 仅对 MLKit 的类改为基于 resourceURL 的 bundle，其余调用保持原样。
+static IMP gMLKOriginalBundleForClass = NULL;
+
+static NSBundle *MLKBundleForClass(id self, SEL _cmd, Class aClass) {
+    NSBundle *bundle = ((NSBundle *(*)(id, SEL, Class))gMLKOriginalBundleForClass)(self, _cmd, aClass);
+    if ([NSStringFromClass(aClass) hasPrefix:@"MLK"]) {
+        NSURL *resourceURL = bundle.resourceURL;
+        if (resourceURL != nil) {
+            NSBundle *resourceBundle = [NSBundle bundleWithURL:resourceURL];
+            if (resourceBundle != nil) {
+                return resourceBundle;
+            }
+        }
+    }
+    return bundle;
+}
+
+__attribute__((constructor))
+static void MLKCatalystInstallBundleHook(void) {
+    Method method = class_getClassMethod([NSBundle class], @selector(bundleForClass:));
+    if (method != NULL) {
+        gMLKOriginalBundleForClass = method_setImplementation(method, (IMP)MLKBundleForClass);
+    }
+}
+#endif // TARGET_OS_MACCATALYST
 EOF
 
   # 同时也拷贝一份到 MLKitCommon，以便一同被 pack_release_zip 压缩进 zip 文件中
@@ -679,6 +833,11 @@ EOF
   download_and_extract "MLKitTextRecognitionDevanagari" "https://dl.google.com/dl/cpdc/179643a21ac697ae/MLKitTextRecognitionDevanagari-6.0.0.tar.gz"
   download_and_extract "MLKitTextRecognitionJapanese"   "https://dl.google.com/dl/cpdc/1855262723e8ed6b/MLKitTextRecognitionJapanese-6.0.0.tar.gz"
   download_and_extract "MLKitTextRecognitionKorean"     "https://dl.google.com/dl/cpdc/7bfa31d60eef9311/MLKitTextRecognitionKorean-6.0.0.tar.gz"
+  download_and_extract "MLKitMDD"                   "https://dl.google.com/dl/cpdc/b14ff2c7cc91cb0f/MLKitMDD-10.0.0.tar.gz"
+  download_and_extract "MLKitDigitalInkRecognition" "https://dl.google.com/dl/cpdc/95473d50497208d4/MLKitDigitalInkRecognition-8.0.0.tar.gz"
+
+  log ""
+  prepare_resource_bundles
 
   log ""
   log "--- Build XCFrameworks ---"
@@ -691,6 +850,8 @@ EOF
   build_xcframework "MLKitTextRecognitionDevanagari"
   build_xcframework "MLKitTextRecognitionJapanese"
   build_xcframework "MLKitTextRecognitionKorean"
+  build_xcframework "MLKitMDD"
+  build_xcframework "MLKitDigitalInkRecognition"
 
   log ""
   log "--- Generate Podspecs ---"
@@ -704,6 +865,8 @@ EOF
   generate_podspec "MLKitTextRecognitionDevanagari" "6.0.0"
   generate_podspec "MLKitTextRecognitionJapanese"   "6.0.0"
   generate_podspec "MLKitTextRecognitionKorean"     "6.0.0"
+  generate_podspec "MLKitMDD"                   "10.0.0"
+  generate_podspec "MLKitDigitalInkRecognition" "8.0.0"
 
   if [[ "$GENERATE_SPECS" == "1" ]]; then
     log ""
@@ -718,6 +881,8 @@ EOF
     generate_spec_repo_podspec "MLKitTextRecognitionDevanagari" "6.0.0"
     generate_spec_repo_podspec "MLKitTextRecognitionJapanese"   "6.0.0"
     generate_spec_repo_podspec "MLKitTextRecognitionKorean"     "6.0.0"
+    generate_spec_repo_podspec "MLKitMDD"                   "10.0.0"
+    generate_spec_repo_podspec "MLKitDigitalInkRecognition" "8.0.0"
   fi
 
   log ""
@@ -738,6 +903,8 @@ target 'YourApp' do
   pod 'MLKitTextRecognitionDevanagari', :path => './LocalPods/MLKitTextRecognitionDevanagari'
   pod 'MLKitTextRecognitionJapanese',   :path => './LocalPods/MLKitTextRecognitionJapanese'
   pod 'MLKitTextRecognitionKorean',     :path => './LocalPods/MLKitTextRecognitionKorean'
+  pod 'MLKitMDD',                   :path => './LocalPods/MLKitMDD'
+  pod 'MLKitDigitalInkRecognition', :path => './LocalPods/MLKitDigitalInkRecognition'
 end
 
 post_install do |installer|
@@ -753,8 +920,8 @@ PODFILE
 
   log ""
   log "--- Verify ---"
-  for name in MLKitCommon MLImage MLKitVision MLKitTextRecognitionCommon MLKitTextRecognition MLKitTextRecognitionChinese MLKitTextRecognitionDevanagari MLKitTextRecognitionJapanese MLKitTextRecognitionKorean; do
-    xcfw="${BUILD_DIR}/${name}.xcframework"
+  for name in MLKitCommon MLImage MLKitVision MLKitTextRecognitionCommon MLKitTextRecognition MLKitTextRecognitionChinese MLKitTextRecognitionDevanagari MLKitTextRecognitionJapanese MLKitTextRecognitionKorean MLKitMDD MLKitDigitalInkRecognition; do
+    xcfw="${BUILD_DIR}/${name}/${name}.xcframework"
     if [[ -d "$xcfw" ]]; then
       log "  $name.xcframework:"
       for platform_dir in "$xcfw"/*/; do
@@ -777,6 +944,8 @@ PODFILE
     pack_release_zip "MLKitTextRecognitionDevanagari"
     pack_release_zip "MLKitTextRecognitionJapanese"
     pack_release_zip "MLKitTextRecognitionKorean"
+    pack_release_zip "MLKitMDD"
+    pack_release_zip "MLKitDigitalInkRecognition"
   fi
 
   log ""
