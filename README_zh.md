@@ -1,4 +1,4 @@
-# Google ML Kit Text Recognition - arm64 iOS 模拟器 / Mac Catalyst 适配方案
+# Google ML Kit Text Recognition - arm64 iOS 模拟器 / Mac Catalyst / 原生 macOS 适配方案
 
 ## 背景
 
@@ -14,14 +14,17 @@ pod_target_xcconfig: {
 
 同样，Google ML Kit 也没有提供 Mac Catalyst（platform=6）切片，Catalyst target 直接链接会被 Xcode 拒绝。本方案一并生成 `ios-arm64_x86_64-maccatalyst` 切片（arm64 原生 + x86_64 Rosetta）。
 
+原生 macOS（AppKit/SwiftUI，platform=1）同样没有官方切片；本方案额外生成 `macos-arm64_x86_64` 切片，并在 `MLKitAbseilStubs` 中内置极简 UIKit 兼容层（`Shims/UIKit`）来满足 MLKit 预编译产物对 `UIImage`/`UIApplication`/`UIDevice` 等少量 UIKit 符号的引用。
+
 ## 方案概述
 
-通过修改 Mach-O 二进制文件的 LC_BUILD_VERSION 加载命令，将平台标识改写为目标平台（iOS Simulator=7 / Mac Catalyst=6），使 Xcode 链接器将这些库识别为对应平台兼容版本。
+通过修改 Mach-O 二进制文件的 LC_BUILD_VERSION 加载命令，将平台标识改写为目标平台（iOS Simulator=7 / Mac Catalyst=6 / 原生 macOS=1），使 Xcode 链接器将这些库识别为对应平台兼容版本。
 
-最终产物为 `.xcframework`，同时包含三个切片：
+最终产物为 `.xcframework`，同时包含四个切片：
 - **ios-arm64**（真机，原始 arm64 切片，platform=2）
 - **ios-arm64_x86_64-simulator**（Apple Silicon 模拟器 arm64 已 patch 为 7 + Intel 模拟器 x86_64 原始 platform=7）
 - **ios-arm64_x86_64-maccatalyst**（Mac Catalyst：arm64 由真机切片 patch 为 6，x86_64 由模拟器切片 7→6）
+- **macos-arm64_x86_64**（原生 macOS：arm64 由真机切片 2→1，x86_64 由模拟器切片 7→1；minos/sdk 改写为 13.0）
 
 ### 平台与架构支持对比
 
@@ -32,6 +35,8 @@ pod_target_xcconfig: {
 | **Apple Silicon 模拟器** (`arm64`) | ❌ 报错 (Linker Error) | ✅ 正常工作 | **解锁支持**（通过 LC_BUILD_VERSION 平台标志修改与符号桩适配） |
 | **Mac Catalyst** (`arm64`) | ❌ 报错 (Linker Error) | ✅ 正常工作 | **解锁支持**（真机切片 platform 2→6 + Catalyst 符号/资源路径适配） |
 | **Mac Catalyst** (`x86_64`) | ❌ 报错 (Linker Error) | ✅ 正常工作（Rosetta） | **解锁支持**（模拟器切片 platform 7→6，识别结果可能与 arm64 略有差异） |
+| **原生 macOS** (`arm64`) | ❌ 报错 (Linker Error) | ✅ 正常工作 | **解锁支持**（真机切片 platform 2→1 + 极简 UIKit 兼容层/资源路径适配） |
+| **原生 macOS** (`x86_64`) | ❌ 报错 (Linker Error) | ✅ 正常工作（Rosetta） | **解锁支持**（模拟器切片 platform 7→1，识别结果可能与 arm64 略有差异） |
 
 ## 技术细节
 
@@ -83,7 +88,7 @@ MLKitTextRecognitionCommon 的二进制文件不包含 LC_BUILD_VERSION 或 LC_V
 - `GULOSLogBasic` / `GULOSLogError`：来自 GoogleUtilities 的日志函数
 - `MLKITx_absl::*`：abseil-cpp 的 C++ 符号（带 MLKITx 前缀的命名空间）
 
-为了优雅解决此问题（无需开发者在宿主工程中手动添加符号桩），构建工具自动生成了一个独立的纯源码 Pod 库 `MLKitAbseilStubs`。该 Pod 包含了 `AbseilStubs.mm` 源码，在 `(TARGET_OS_SIMULATOR && defined(__arm64__)) || TARGET_OS_MACCATALYST` 条件下编译。`MLKitCommon` 对其声明了强依赖，使得 CocoaPods 会在 Xcode 构建时全自动将其引入并链接。
+为了优雅解决此问题（无需开发者在宿主工程中手动添加符号桩），构建工具自动生成了一个独立的纯源码 Pod 库 `MLKitAbseilStubs`。该 Pod 包含了 `AbseilStubs.mm` 源码，在 `(TARGET_OS_SIMULATOR && defined(__arm64__)) || TARGET_OS_MACCATALYST || (TARGET_OS_OSX && !TARGET_OS_MACCATALYST)` 条件下编译（原生 macOS 的 UIKit shim 源码在同一个 Pod 的 `Shims/UIKit/` 下）。`MLKitCommon` 对其声明了强依赖，使得 CocoaPods 会在 Xcode 构建时全自动将其引入并链接。
 
 ### 6. Mac Catalyst 适配要点
 
@@ -93,6 +98,21 @@ MLKitTextRecognitionCommon 的二进制文件不包含 LC_BUILD_VERSION 或 LC_V
 - **模型资源路径**：MLKit 用 `[[NSBundle bundleForClass:MLKTextRecognizer] bundleURL]` + `LatinOCRResources.bundle` 拼接模型目录。iOS 扁平 bundle 里资源就在 `.app` 根下；Catalyst 的资源在 `Contents/Resources` 下，拼出的路径不存在会抛 `Invalid model path.`。桩在 Catalyst 下 hook `+[NSBundle bundleForClass:]`，仅对 `MLK*` 类返回以 `resourceURL` 为根目录的 bundle，其余调用保持原样。
 - **资源包布局**：MLKit 引擎按 iOS 扁平布局直接读取 `OCRResources.bundle/` 根目录下的模型文件。podspec 因此用 `s.resources = ["Resources/LatinOCRResources.bundle"]`（而非 `resource_bundles`，后者在 Catalyst 下会生成 `Contents/Resources/...` 嵌套布局）拷贝扁平 `.bundle` 目录，iOS / 模拟器 / Catalyst 三端布局一致；`MLKitDigitalInkRecognition_resource` 同理。
 
+### 7. 原生 macOS 适配要点
+
+- **平台标识**：arm64 由真机切片 2→1，x86_64 由模拟器切片 7→1，合并后 `xcodebuild -create-xcframework` 自动归类为 `macos-arm64_x86_64`；对 `.o` 的 python patch 同时把 minos/sdk 改写为 13.0（vtool 在 object 文件上常因 load commands 空间不足失败），避免链接器 "built for newer macOS version" 警告。
+- **缺失符号面很小**：对 MLKit 各 pod 的 arm64 切片做未定义符号审计，UIKit 相关引用只有 4 个类（`UIImage`、`UIApplication`、`UIDevice`）、7 个 C 符号（4 个 `UIApplication*Notification` 通知名、`UIBackgroundTaskInvalid`、`UIImagePNGRepresentation`、`UIImageJPEGRepresentation`），外加 Catalyst 已处理的 OpenGLES 桩；没有 CoreTelephony/AddressBook 等其它 iOS 专属框架引用。其余依赖（Accelerate、AVFoundation、CoreGraphics、CoreImage、CoreMedia、CoreVideo、CoreLocation、LocalAuthentication、Network、Foundation）macOS SDK 都有。
+- **极简 UIKit 兼容层**（`MLKitAbseilStubs/Shims/UIKit/UIKit.h` + `UIKitShim.mm`，仅 `TARGET_OS_OSX && !TARGET_OS_MACCATALYST` 编译）：
+  - `UIImage`：包装 `CGImage` + `imageOrientation` + `scale` + `size`，`UIImagePNG/JPEGRepresentation` 用 ImageIO 实现；MLKitVision 走 `CGImage`/`imageOrientation` 的 CoreGraphics 路径
+  - `UIApplication`：`sharedApplication`、`applicationState`、通知名常量；`beginBackgroundTask*` 返回递增的有效任务 ID（不能返回 `UIBackgroundTaskInvalid`——MLKitMDD 的前台下载服务拿不到有效 ID 时模型下载会卡在 0/10 不报错）、`endBackgroundTask:` no-op、`backgroundTimeRemaining`
+  - `UIDevice`：`model=Mac`、`systemName=macOS`、`systemVersion` 等安全默认值，以及 `batteryState`/`batteryLevel`/`batteryMonitoringEnabled`（MLKitCommon 的 Clearcut 统计 `isUnplugged` 会访问，缺失会抛 unrecognized selector）
+  - `NSValue` 几何分类：iOS 的 UIKit 给 `NSValue` 提供了 `valueWithCGPoint:`/`CGPointValue` 等（macOS Foundation 没有），运行时 `MLKVisionKitTextRecognizer buildCornerPoints:` 会调用，shim 补上了 CGPoint/CGSize/CGRect/CGAffineTransform 版本
+  - OpenGLES 桩与 `+[NSBundle bundleForClass:]` 的 `resourceURL` hook 与 Catalyst 共用同一段代码（原生 macOS 资源同样在 `Contents/Resources`）
+- **GULOSLog 桩只在 arm64 模拟器编译**（`#if TARGET_OS_SIMULATOR`）；Catalyst 与原生 macOS 的 GoogleUtilities 自带真实实现，避免静态链接重复符号。
+- **header-only，不注册 UIKit 模块**：`MLKitAbseilStubs` podspec 用 `s.osx.public_header_files = ["Shims/UIKit/UIKit.h"]` + `header_mappings_dir = "Shims"` 暴露 `<UIKit/UIKit.h>`，让 `MLImage`/`MLKitVision` 的公开头文件和 Swift module 能通过 `#import <UIKit/UIKit.h>` 编译；故意不命名为 `UIKit` 模块，避免宿主 App 的 `#if canImport(UIKit)` 误判以及资产目录生成代码引用 `UIColor` 等不存在的类型。宿主 Swift 代码在 macOS 上**不要 `import UIKit`**，直接使用 shim 暴露的 `UIImage(cgImage:)`（类型经 MLKit 模块可见）包装 `CGImage`/`NSImage` 的 CGImage 传入 `VisionImage(image:)` / `MLImage(image:)`。
+- **podspec 平台化**：所有二进制 pod 改为 `s.platforms = { :ios => "15.5", :osx => "13.0" }`，框架列表拆分为 `s.ios.frameworks`（含 UIKit）与 `s.osx.frameworks`（去掉 UIKit）；`s.resources` 扁平资源包在 macOS app 中同样落到 `Contents/Resources/<Xxx>Resources.bundle/`。
+- **宿主 Podfile**：`platform :osx, '13.0'`，pod 列表与 iOS 相同（无需额外 pod）；`post_install` 需要把 pod target 的 `MACOSX_DEPLOYMENT_TARGET` 统一为 `13.0`（GoogleUtilities/GTM 等第三方 pod 声明的最小 macOS 版本低于 Xcode 27 支持的 12.0+，不改会直接报错）并删除 `EXCLUDED_ARCHS[sdk=macosx*]`。
+
 ## 处理流程
 
 ```
@@ -101,16 +121,18 @@ MLKitTextRecognitionCommon 的二进制文件不包含 LC_BUILD_VERSION 或 LC_V
         |-- lipo -thin arm64 --> arm64 slice --+--> device（platform=2 保持不变；无平台命令时插入 2）
         |                                      +--> sim arm64（platform -> 7）
         |                                      +--> catalyst arm64（platform -> 6）
+        |                                      +--> macos arm64（platform -> 1，minos/sdk 13.0）
         |                     ar archive 时逐个 .o patch 后用 libtool 重新打包
         |
         |-- lipo -thin x86_64 --> x86_64 slice --+--> sim x86_64（原始 platform=7）
                                                 +--> catalyst x86_64（platform 7 -> 6）
+                                                +--> macos x86_64（platform 7 -> 1，minos/sdk 13.0）
         v
-合并 sim = arm64 + x86_64；合并 catalyst = arm64 + x86_64
+合并 sim / catalyst / macos 各自 arm64 + x86_64
         v
-xcodebuild -create-xcframework（device + simulator + maccatalyst 切片）
+xcodebuild -create-xcframework（device + simulator + maccatalyst + macos 切片）
         v
-最终 .xcframework（arm64 真机 + arm64/x86_64 模拟器 + arm64/x86_64 Mac Catalyst）
+最终 .xcframework（arm64 真机 + arm64/x86_64 模拟器 + arm64/x86_64 Mac Catalyst + arm64/x86_64 原生 macOS）
 ```
 
 ## 依赖关系
@@ -136,7 +158,7 @@ MLKitTextRecognition (7.0.0)
 1. **生成发布文件**：运行 `./build_local_pods.sh`。这会在本地自动生成两个目录：
    - `Releases/`：包含了所有打包好的 `.xcframework.zip` 二进制压缩包。
    - `Specs/`：包含了符合 CocoaPods 规格的自定义 Specs 目录结构，其内部自动指向了您配置的 GitHub Releases 链接。
-2. **发布二进制**：在您的 GitHub 二进制托管仓库中创建一个 Release（如 `v1.0.2`，需与脚本中的 `GITHUB_TAG` 一致），把 `Releases/` 下所有的 `.xcframework.zip` 文件直接拖进去上传。
+2. **发布二进制**：在您的 GitHub 二进制托管仓库中创建一个 Release（如 `v1.0.3`，需与脚本中的 `GITHUB_TAG` 一致），把 `Releases/` 下所有的 `.xcframework.zip` 文件直接拖进去上传。
 3. **推送 Spec 仓库**：在 GitHub 上建一个轻量的 Specs 仓库（如 `google-mlkit-ios-arm64-simulator-specs`），将本地 `Specs/` 目录下的内容初始化为 Git 仓库并推送到远程。
 4. **宿主 App `Podfile` 引入**：
    在宿主项目的 `Podfile` 顶部引入您的私有源，然后像普通 Pod 依赖一样声明即可：
@@ -157,6 +179,53 @@ MLKitTextRecognition (7.0.0)
 2. `Podfile` 与 iOS 完全相同（同一私有 spec 源）；`pod install` 后 CocoaPods 会为 Catalyst target 自动选用 `ios-arm64_x86_64-maccatalyst` 切片。
 3. 用 `-destination 'platform=macOS,variant=Mac Catalyst'` 构建，arm64 原生运行、x86_64 经 Rosetta 运行均已验证。
 4. 模型资源由 podspec 的 `s.resources` 自动拷到 `Contents/Resources/<Script>OCRResources.bundle/`（扁平布局），无需宿主添加额外脚本。
+
+### 在原生 macOS 中使用
+
+原生 macOS（AppKit/SwiftUI 目标，非 Catalyst）同样使用私有 spec 源或本地 LocalPods，pod 列表与 iOS 相同：
+
+```ruby
+# Podfile
+source 'https://github.com/iwater/google-mlkit-ios-arm64-simulator-specs.git'
+source 'https://cdn.cocoapods.org/'
+platform :osx, '13.0'
+
+target 'YourMacApp' do
+  use_frameworks! :linkage => :static
+  pod 'MLKitCommon', '~> 14.0.0'
+  pod 'MLKitVision', '~> 10.0.0'
+  pod 'MLKitTextRecognitionCommon', '~> 6.0.0'
+  pod 'MLKitTextRecognition', '~> 7.0.0'
+end
+
+post_install do |installer|
+  installer.pods_project.targets.each do |target|
+    target.build_configurations.each do |config|
+      config.build_settings['MACOSX_DEPLOYMENT_TARGET'] = '13.0'
+      config.build_settings.delete 'EXCLUDED_ARCHS[sdk=macosx*]'
+    end
+  end
+end
+```
+
+```swift
+import AppKit
+import MLKitTextRecognition
+import MLKitVision
+// 注意：macOS 上不要 import UIKit；UIImage 由 MLKitAbseilStubs 的 shim 提供
+let uiImage = UIImage(cgImage: cgImage)!   // 用 NSImage/CGContext 得到 CGImage
+let visionImage = VisionImage(image: uiImage)
+visionImage.orientation = uiImage.imageOrientation
+let recognizer = TextRecognizer.textRecognizer()
+recognizer.process(visionImage) { text, error in
+    print(text?.text ?? "")
+}
+```
+
+1. 宿主 target 使用原生 macOS 目标（`SDKROOT = macosx`、`MACOSX_DEPLOYMENT_TARGET = 13.0`），不要打开 Catalyst。
+2. `pod install` 后 CocoaPods 会为 macOS target 自动选用 `macos-arm64_x86_64` 切片；`MLKitAbseilStubs` 的 `<UIKit/UIKit.h>` 文本头自动加入头搜索路径，无需额外配置。
+3. 已实测 `platform=macOS` 构建：arm64 原生运行与 x86_64 经 Rosetta 运行均能完成 Latin / Chinese OCR；模型资源由 `s.resources` 拷到 `Contents/Resources/<Script>OCRResources.bundle/`。
+4. 可同时存在 iOS target 与 macOS target（各自 platform），同一套 pod。
 
 ### 方式二：本地 LocalPods 集成
 
@@ -188,6 +257,9 @@ post_install do |installer|
     target.build_configurations.each do |config|
       config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.5'
       config.build_settings.delete 'EXCLUDED_ARCHS[sdk=iphonesimulator*]'
+      # 原生 macOS target 需要
+      config.build_settings['MACOSX_DEPLOYMENT_TARGET'] = '13.0'
+      config.build_settings.delete 'EXCLUDED_ARCHS[sdk=macosx*]'
     end
   end
 end
@@ -226,9 +298,9 @@ LocalPods/MLKitDigitalInkRecognition.xcframework
 ./build_local_pods.sh
 ```
 
-脚本会自动下载指定版本的 framework、准备扁平资源包、patch 平台标识（模拟器 7 / Catalyst 6）、生成含三种切片的 xcframework、podspec、Specs 与 Releases 压缩包。
+脚本会自动下载指定版本的 framework、准备扁平资源包、生成 UIKit shim 源码、patch 平台标识（模拟器 7 / Catalyst 6 / 原生 macOS 1）、生成含四种切片的 xcframework、podspec、Specs 与 Releases 压缩包。
 
-> 发布新版本时记得同步更新 `GITHUB_TAG`（默认 `v1.0.2`），把 `Releases/` 下的 zip 上传到对应 Release，并把 `Specs/` 推送到 spec 仓库。
+> 发布新版本时记得同步更新 `GITHUB_TAG`（默认 `v1.0.3`），把 `Releases/` 下的 zip 上传到对应 Release，并把 `Specs/` 推送到 spec 仓库（原生 macOS 的 shim 源码 `Shims/UIKit/*` 随 `MLKitCommon.xcframework.zip` 一起分发）。
 
 修改版本号：编辑 build_local_pods.sh 中的下载 URL 和版本号。
 
@@ -236,7 +308,9 @@ LocalPods/MLKitDigitalInkRecognition.xcframework
 
 1. **arm64 模拟器性能**：patch 后的二进制在模拟器上运行时，部分功能可能因缺少真机硬件加速（如 Neural Engine）而降级，但核心 OCR 功能正常工作
 2. **__.SYMDEF 符号表**：原始 Google MLKit 的 ar archive 中 __.SYMDEF 可能包含不属于该 archive 的符号（来自合并构建），重新打包后这些符号会丢失，需要通过 stub 补充
-3. **Mac Catalyst 为社区方案**：Google 官方未声明支持 Catalyst。当前仅实测 TextRecognition（Latin + Chinese，arm64 原生 + x86_64 Rosetta）；GL/GPU 相关路径被桩为不支持，OCR 走 CPU/XNNPACK 正常。x86_64 Catalyst 用的是改写为 platform=6 的模拟器切片，识别结果可能与 arm64 有细微差异。其他 MLKit 产品（FaceDetection、DigitalInk、BarcodeScanning 等）仅完成切片/链接适配，未做运行时验证。
+3. **Mac Catalyst / 原生 macOS 为社区方案**：Google 官方未声明支持。原生 macOS（arm64 原生 + x86_64 Rosetta）已实测 TextRecognition 的 Latin、Chinese、Japanese、Korean、Devanagari 五种模型，以及 DigitalInkRecognition + MLKitMDD（经 `ModelManager` 从 dl.google.com 下载 en 模型 10/10 完成并识别手写笔画返回候选）；Catalyst（arm64 原生 + x86_64 Rosetta）已实测 TextRecognition 五种模型与 DigitalInkRecognition + MLKitMDD；iOS 模拟器已实测 TextRecognition Latin + Chinese（其他语言包与 DigitalInk 未在 iOS 模拟器单独回归）。GL/GPU 相关路径被桩为不支持，OCR 走 CPU/XNNPACK 正常。x86_64 的 Catalyst / macOS 切片由模拟器切片改写，识别结果可能与 arm64 有细微差异。
+4. **原生 macOS UIKit 兼容层很薄**：只覆盖 MLKit OCR 路径实际用到的符号；若其它 MLKit 产品或未来版本引用了新的 UIKit API，需要在 `Shims/UIKit/UIKitShim.mm` 继续补方法。兼容层不注册名为 `UIKit` 的模块，宿主 macOS 代码不能用 `import UIKit`，应使用 shim 的 `UIImage(cgImage:)` 包装 CGImage。
+5. **其他 MLKit 产品**：仓库内的 MLKitMDD 与 MLKitDigitalInkRecognition 已生成 `macos-arm64_x86_64` 切片并完成运行时验证（模型下载 + 识别）；FaceDetection、BarcodeScanning 等未包含在本仓库的 pod 未做验证，若将来加入需按同样方式补切片和可能缺失的 UIKit 选择器。
 
 ## 权利声明与许可证
 
@@ -263,10 +337,12 @@ LocalPods/MLKitDigitalInkRecognition.xcframework
 |   +-- Podfile                  # CocoaPods 配置模板
 |   +-- MLKitCommon/
 |   |   +-- MLKitCommon.podspec  # 二进制 podspec，链入 MLKitCommon framework 并依赖 MLKitAbseilStubs
-|   |   +-- MLKitCommon.xcframework/ # 含 arm64 模拟器架构的二进制
+|   |   +-- MLKitCommon.xcframework/ # 含真机/模拟器/Catalyst/原生 macOS 四类切片的二进制
 |   +-- MLKitAbseilStubs/
-|   |   +-- MLKitAbseilStubs.podspec # 桩文件源码 podspec
-|   |   +-- AbseilStubs.mm           # 桩文件实现源码
+|   |   +-- MLKitAbseilStubs.podspec # 桩文件 + macOS UIKit shim 的源码 podspec
+|   |   +-- AbseilStubs.mm           # Abseil/GULOSLog/OpenGLES 桩 + NSBundle hook
+|   |   +-- Shims/UIKit/UIKit.h      # 原生 macOS 极简 UIKit 头（UIImage/UIApplication/UIDevice/NSValue 分类）
+|   |   +-- Shims/UIKit/UIKitShim.mm # 原生 macOS UIKit 兼容层实现
 |   +-- MLImage/
 |   |   +-- MLImage.podspec
 |   |   +-- MLImage.xcframework/

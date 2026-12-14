@@ -1,4 +1,4 @@
-# Google ML Kit Text Recognition - arm64 iOS Simulator / Mac Catalyst Patch
+# Google ML Kit Text Recognition - arm64 iOS Simulator / Mac Catalyst / Native macOS Patch
 
 ## Background
 
@@ -14,14 +14,17 @@ When running iOS Simulator from Xcode on Apple Silicon Macs (M1/M2/M3/M4), these
 
 Likewise, Google ML Kit ships no Mac Catalyst (platform=6) slice, so Catalyst targets are rejected by Xcode's linker. This project also emits an `ios-arm64_x86_64-maccatalyst` slice (native arm64 + x86_64 via Rosetta).
 
+Native macOS (AppKit/SwiftUI, platform=1) has no official slice either. This project additionally emits a `macos-arm64_x86_64` slice and bundles a minimal UIKit compatibility shim (`Shims/UIKit` inside `MLKitAbseilStubs`) covering the small set of UIKit symbols referenced by the prebuilt MLKit objects (`UIImage`/`UIApplication`/`UIDevice`, etc.).
+
 ## Overview
 
-This solution patches Mach-O binary files by modifying the `LC_BUILD_VERSION` load command, rewriting the platform identifier to the target platform (iOS Simulator=7 / Mac Catalyst=6). This makes the Xcode linker accept these libraries for the corresponding platform.
+This solution patches Mach-O binary files by modifying the `LC_BUILD_VERSION` load command, rewriting the platform identifier to the target platform (iOS Simulator=7 / Mac Catalyst=6 / native macOS=1). This makes the Xcode linker accept these libraries for the corresponding platform.
 
-The final output is an `.xcframework` containing three slices:
+The final output is an `.xcframework` containing four slices:
 - **ios-arm64** — device, original arm64 slice (platform=2)
 - **ios-arm64_x86_64-simulator** — patched arm64 (platform=7) + original x86_64 simulator (platform=7)
 - **ios-arm64_x86_64-maccatalyst** — arm64 from the device slice retagged to 6 + x86_64 from the simulator slice retagged 7→6
+- **macos-arm64_x86_64** — native macOS: arm64 from the device slice 2→1 + x86_64 from the simulator slice 7→1, with minos/sdk rewritten to 13.0
 
 ### Platform Support Comparison
 
@@ -32,6 +35,8 @@ The final output is an `.xcframework` containing three slices:
 | **Apple Silicon Simulator** (`arm64`) | ❌ Linker Error | ✅ Works | **Enabled** (Patched platform identifier & resolved symbol stubs) |
 | **Mac Catalyst** (`arm64`) | ❌ Linker Error | ✅ Works | **Enabled** (Device slice platform 2→6 + Catalyst symbol/resource shims) |
 | **Mac Catalyst** (`x86_64`) | ❌ Linker Error | ✅ Works (Rosetta) | **Enabled** (Simulator slice platform 7→6; output may differ slightly from arm64) |
+| **Native macOS** (`arm64`) | ❌ Linker Error | ✅ Works | **Enabled** (Device slice platform 2→1 + minimal UIKit shim/resource shims) |
+| **Native macOS** (`x86_64`) | ❌ Linker Error | ✅ Works (Rosetta) | **Enabled** (Simulator slice platform 7→1; output may differ slightly from arm64) |
 
 ## Technical Details
 
@@ -83,7 +88,7 @@ The prebuilt MLKitCommon xcframework references symbols defined in other librari
 - `GULOSLogBasic` / `GULOSLogError` — logging functions from GoogleUtilities
 - `MLKITx_absl::*` — abseil-cpp C++ symbols in a custom `MLKITx` namespace
 
-To resolve this without forcing developers to add stubs manually in their host app, the builder automatically bundles a secondary source-code Pod called `MLKitAbseilStubs` which includes `AbseilStubs.mm` compiled under `(TARGET_OS_SIMULATOR && defined(__arm64__)) || TARGET_OS_MACCATALYST`. `MLKitCommon` declares a dependency on `MLKitAbseilStubs`, allowing CocoaPods to link these missing stubs automatically during compilation.
+To resolve this without forcing developers to add stubs manually in their host app, the builder automatically bundles a secondary source-code Pod called `MLKitAbseilStubs` which includes `AbseilStubs.mm` compiled under `(TARGET_OS_SIMULATOR && defined(__arm64__)) || TARGET_OS_MACCATALYST || (TARGET_OS_OSX && !TARGET_OS_MACCATALYST)` (the native macOS UIKit shim sources live in the same pod under `Shims/UIKit/`). `MLKitCommon` declares a dependency on `MLKitAbseilStubs`, allowing CocoaPods to link these missing stubs automatically during compilation.
 
 ### 6. Mac Catalyst Notes
 
@@ -91,7 +96,22 @@ To resolve this without forcing developers to add stubs manually in their host a
 - **OpenGL ES link-time stubs**: the Mac Catalyst SDK ships no OpenGLES link stubs, yet the prebuilt `MLKitTextRecognitionCommon` still references `CVOpenGLESTextureCache*` and `EAGLContext`. The Catalyst block of `MLKitAbseilStubs` provides stubs returning "unsupported" and uses an `EAGLContextStub` class with an `_OBJC_CLASS_$_EAGLContext` symbol alias, avoiding a duplicate class against the OpenGLES.framework loaded at runtime. OCR does not use the GL path.
 - **GULOSLog\***: GoogleUtilities on Catalyst already defines `GULOSLogBasic/GULOSLogError`, so the stubs skip them under Catalyst to avoid duplicate symbols in static linkage.
 - **Model resource path**: MLKit resolves the model directory via `[[NSBundle bundleForClass:MLKTextRecognizer] bundleURL]` + `LatinOCRResources.bundle`. On iOS flat bundles resources live at the `.app` root; on Catalyst they live under `Contents/Resources`, so the computed path does not exist and MLKit throws `Invalid model path.`. The stub hooks `+[NSBundle bundleForClass:]` under Catalyst and, only for `MLK*` classes, returns a bundle rooted at `resourceURL`; all other callers are untouched.
-- **Resource bundle layout**: the MLKit engine reads model files directly from the flat `OCRResources.bundle/` root. The podspecs therefore use `s.resources = ["Resources/LatinOCRResources.bundle"]` instead of `resource_bundles` (which produces a nested `Contents/Resources/...` layout under Catalyst), giving the same flat layout on iOS, simulator, and Catalyst; `MLKitDigitalInkRecognition_resource` is handled the same way.
+- **Resource bundle layout**: the MLKit engine reads model files directly from the flat `OCRResources.bundle/` root. The podspecs therefore use `s.resources = ["Resources/LatinOCRResources.bundle"]` instead of `resource_bundles` (which produces a nested `Contents/Resources/...` layout under Catalyst), giving the same flat layout on iOS, simulator, Catalyst, and native macOS; `MLKitDigitalInkRecognition_resource` is handled the same way.
+
+### 7. Native macOS Notes
+
+- **Platform tag**: arm64 comes from the device slice (2→1) and x86_64 from the simulator slice (7→1); `xcodebuild -create-xcframework` classifies them as `macos-arm64_x86_64`. The python `.o` patcher also rewrites minos/sdk to 13.0 (`vtool` often fails on object files with "not enough space to hold load commands"), avoiding linker "built for newer macOS version" warnings.
+- **Small missing surface**: an undefined-symbol audit of the MLKit arm64 slices shows the UIKit references are only 4 classes (`UIImage`, `UIApplication`, `UIDevice`) and 7 C symbols (4 `UIApplication*Notification` names, `UIBackgroundTaskInvalid`, `UIImagePNGRepresentation`, `UIImageJPEGRepresentation`), plus the OpenGLES stubs already handled for Catalyst. No CoreTelephony/AddressBook or other iOS-only framework references. All other dependencies (Accelerate, AVFoundation, CoreGraphics, CoreImage, CoreMedia, CoreVideo, CoreLocation, LocalAuthentication, Network, Foundation) exist in the macOS SDK.
+- **Minimal UIKit compatibility shim** (`MLKitAbseilStubs/Shims/UIKit/UIKit.h` + `UIKitShim.mm`, compiled only under `TARGET_OS_OSX && !TARGET_OS_MACCATALYST`):
+  - `UIImage`: wraps `CGImage` + `imageOrientation` + `scale` + `size`; `UIImagePNG/JPEGRepresentation` implemented with ImageIO; MLKitVision takes the CoreGraphics path using `CGImage`/`imageOrientation`.
+  - `UIApplication`: `sharedApplication`, `applicationState`, notification-name constants; `beginBackgroundTask*` returns incrementing valid task IDs (it must NOT return `UIBackgroundTaskInvalid` — without a valid ID, MLKitMDD's foreground download service stalls model downloads at 0/10 with no error), no-op `endBackgroundTask:`, `backgroundTimeRemaining`.
+  - `UIDevice`: safe defaults (`model=Mac`, `systemName=macOS`, `systemVersion`, etc.) plus `batteryState`/`batteryLevel`/`batteryMonitoringEnabled` (MLKitCommon's Clearcut analytics `isUnplugged` reads them; missing selectors throw).
+  - `NSValue` geometry category: iOS UIKit adds `valueWithCGPoint:`/`CGPointValue` etc. to `NSValue` (macOS Foundation does not); `MLKVisionKitTextRecognizer buildCornerPoints:` calls them at runtime, so the shim adds CGPoint/CGSize/CGRect/CGAffineTransform variants.
+  - The OpenGLES stubs and the `+[NSBundle bundleForClass:]` → `resourceURL` hook are shared with Catalyst (native macOS resources also live under `Contents/Resources`).
+- **GULOSLog stubs only compile for arm64 simulator** (`#if TARGET_OS_SIMULATOR`); GoogleUtilities on Catalyst and native macOS provides the real implementations, avoiding duplicate symbols in static linkage.
+- **Header-only, no UIKit module**: the `MLKitAbseilStubs` podspec exposes `<UIKit/UIKit.h>` via `s.osx.public_header_files = ["Shims/UIKit/UIKit.h"]` and `header_mappings_dir = "Shims"`, so `MLImage`/`MLKitVision` public headers and Swift modules compile. It is deliberately not registered as a module named `UIKit`, so the host app's `#if canImport(UIKit)` stays false on macOS (otherwise asset-catalog generated code would reference `UIColor` and other missing types). Host Swift code on macOS must **not** `import UIKit`; use the shim `UIImage(cgImage:)` (visible through the MLKit modules) to wrap a `CGImage` from `NSImage`/`CGContext` and pass it to `VisionImage(image:)` / `MLImage(image:)`.
+- **Platform-aware podspecs**: all binary pods use `s.platforms = { :ios => "15.5", :osx => "13.0" }`; frameworks are split into `s.ios.frameworks` (with UIKit) and `s.osx.frameworks` (without UIKit). Flat resource bundles from `s.resources` also land in `Contents/Resources/<Xxx>Resources.bundle/` on macOS.
+- **Host Podfile**: use `platform :osx, '13.0'` and the same pod list as iOS (no extra pod). `post_install` must set `MACOSX_DEPLOYMENT_TARGET = 13.0` on pod targets (third-party pods such as GoogleUtilities/GTM declare macOS minimums below Xcode 27's supported 12.0+ range) and delete `EXCLUDED_ARCHS[sdk=macosx*]`.
 
 ## Build Flow
 
@@ -101,16 +121,18 @@ Original fat binary (x86_64 + arm64)
         |-- lipo -thin arm64 --> arm64 slice --+--> device (keep platform=2; insert 2 when missing)
         |                                      +--> sim arm64 (platform -> 7)
         |                                      +--> catalyst arm64 (platform -> 6)
+        |                                      +--> macos arm64 (platform -> 1, minos/sdk 13.0)
         |                     ar archives: patch each .o, then repack with libtool -static
         |
         |-- lipo -thin x86_64 --> x86_64 slice --+--> sim x86_64 (original platform=7)
                                                 +--> catalyst x86_64 (platform 7 -> 6)
+                                                +--> macos x86_64 (platform 7 -> 1, minos/sdk 13.0)
         v
-merge sim = arm64 + x86_64; merge catalyst = arm64 + x86_64
+merge sim / catalyst / macos each as arm64 + x86_64
         v
-xcodebuild -create-xcframework (device + simulator + maccatalyst slices)
+xcodebuild -create-xcframework (device + simulator + maccatalyst + macos slices)
         v
-Final .xcframework (arm64 device + arm64/x86_64 simulator + arm64/x86_64 Mac Catalyst)
+Final .xcframework (arm64 device + arm64/x86_64 simulator + arm64/x86_64 Mac Catalyst + arm64/x86_64 native macOS)
 ```
 
 ## Dependencies
@@ -136,7 +158,7 @@ This is the most elegant way to integrate. You upload the built binary `.zip` co
 1. **Generate Release Files**: Run `./build_local_pods.sh`. This automatically generates:
    - `Releases/`: Contains all packaged `.xcframework.zip` binary archives.
    - `Specs/`: Contains the CocoaPods-compliant custom Specs directory structure for both `MLKitCommon` and `MLKitAbseilStubs` pointing to GitHub.
-2. **Publish Binaries**: Create a Release (e.g. `v1.0.2`, matching `GITHUB_TAG` in the script) in your GitHub binary hosting repository and upload all the `.xcframework.zip` files from the `Releases/` directory.
+2. **Publish Binaries**: Create a Release (e.g. `v1.0.3`, matching `GITHUB_TAG` in the script) in your GitHub binary hosting repository and upload all the `.xcframework.zip` files from the `Releases/` directory.
 3. **Push Specs Repo**: Create a lightweight Specs repository on GitHub (e.g. `google-mlkit-ios-arm64-simulator-specs`), initialize the local `Specs/` directory as a Git repo, add your files, and push it.
 4. **Host App `Podfile` Integration**:
    Add your private source at the top of your host project's `Podfile`, then declare dependencies as usual:
@@ -157,6 +179,53 @@ This is the most elegant way to integrate. You upload the built binary `.zip` co
 2. The `Podfile` is identical to iOS (same private spec source); after `pod install`, CocoaPods automatically selects the `ios-arm64_x86_64-maccatalyst` slice for Catalyst targets.
 3. Build with `-destination 'platform=macOS,variant=Mac Catalyst'`; verified on native arm64 and on x86_64 via Rosetta.
 4. Model resources are copied by the podspec's `s.resources` into `Contents/Resources/<Script>OCRResources.bundle/` (flat layout); no extra host script needed.
+
+### Using with Native macOS
+
+Native macOS (AppKit/SwiftUI target, not Catalyst) uses the same private spec source or local LocalPods with the same pod list as iOS:
+
+```ruby
+# Podfile
+source 'https://github.com/iwater/google-mlkit-ios-arm64-simulator-specs.git'
+source 'https://cdn.cocoapods.org/'
+platform :osx, '13.0'
+
+target 'YourMacApp' do
+  use_frameworks! :linkage => :static
+  pod 'MLKitCommon', '~> 14.0.0'
+  pod 'MLKitVision', '~> 10.0.0'
+  pod 'MLKitTextRecognitionCommon', '~> 6.0.0'
+  pod 'MLKitTextRecognition', '~> 7.0.0'
+end
+
+post_install do |installer|
+  installer.pods_project.targets.each do |target|
+    target.build_configurations.each do |config|
+      config.build_settings['MACOSX_DEPLOYMENT_TARGET'] = '13.0'
+      config.build_settings.delete 'EXCLUDED_ARCHS[sdk=macosx*]'
+    end
+  end
+end
+```
+
+```swift
+import AppKit
+import MLKitTextRecognition
+import MLKitVision
+// Note: do NOT `import UIKit` on macOS; UIImage comes from the MLKitAbseilStubs shim
+let uiImage = UIImage(cgImage: cgImage)!   // CGImage from NSImage/CGContext
+let visionImage = VisionImage(image: uiImage)
+visionImage.orientation = uiImage.imageOrientation
+let recognizer = TextRecognizer.textRecognizer()
+recognizer.process(visionImage) { text, error in
+    print(text?.text ?? "")
+}
+```
+
+1. Use a native macOS target (`SDKROOT = macosx`, `MACOSX_DEPLOYMENT_TARGET = 13.0`); do not enable Catalyst.
+2. After `pod install`, CocoaPods picks the `macos-arm64_x86_64` slice automatically; the `<UIKit/UIKit.h>` text header from `MLKitAbseilStubs` is added to header search paths with no extra setup.
+3. Verified with `-destination 'platform=macOS'`: arm64 native and x86_64 via Rosetta both complete Latin / Chinese OCR; model resources are copied by `s.resources` to `Contents/Resources/<Script>OCRResources.bundle/`.
+4. iOS and macOS targets can coexist in the same project (each with its own platform and the same pods).
 
 ### Option 2: Local LocalPods Integration
 
@@ -188,6 +257,9 @@ post_install do |installer|
     target.build_configurations.each do |config|
       config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.5'
       config.build_settings.delete 'EXCLUDED_ARCHS[sdk=iphonesimulator*]'
+      # Required for a native macOS target
+      config.build_settings['MACOSX_DEPLOYMENT_TARGET'] = '13.0'
+      config.build_settings.delete 'EXCLUDED_ARCHS[sdk=macosx*]'
     end
   end
 end
@@ -227,9 +299,9 @@ To rebuild (e.g. when updating versions), run:
 ./build_local_pods.sh
 ```
 
-The script automatically downloads the specified framework versions, prepares the flat resource bundles, patches platform identifiers (simulator 7 / Catalyst 6), generates xcframeworks with all three slices, podspecs, Specs and Releases zips.
+The script automatically downloads the specified framework versions, prepares the flat resource bundles, generates the UIKit shim sources, patches platform identifiers (simulator 7 / Catalyst 6 / native macOS 1), generates xcframeworks with all four slices, podspecs, Specs and Releases zips.
 
-> When publishing a new version, keep `GITHUB_TAG` in sync (default `v1.0.2`), upload the zips under `Releases/` to that GitHub Release, and push `Specs/` to the specs repository.
+> When publishing a new version, keep `GITHUB_TAG` in sync (default `v1.0.3`), upload the zips under `Releases/` to that GitHub Release, and push `Specs/` to the specs repository (the native macOS shim sources `Shims/UIKit/*` ship inside `MLKitCommon.xcframework.zip`).
 
 To change versions: edit the download URLs and version numbers in `build_local_pods.sh`.
 
@@ -237,7 +309,9 @@ To change versions: edit the download URLs and version numbers in `build_local_p
 
 1. **arm64 Simulator Performance**: Patched binaries may have degraded features on simulator due to missing hardware acceleration (e.g. Neural Engine), but core OCR functionality works correctly.
 2. **__.SYMDEF Symbol Table**: The original Google MLKit ar archives may contain `__.SYMDEF` entries referencing symbols from other archives (from merged builds). These symbols are lost after repacking and must be supplemented via stubs.
-3. **Mac Catalyst is a community workaround**: Google does not officially list Catalyst support. Only TextRecognition (Latin + Chinese, arm64 native + x86_64 Rosetta) has been tested at runtime; GL/GPU paths are stubbed as unsupported while OCR runs on CPU/XNNPACK. The x86_64 Catalyst slice is the retagged x86_64 simulator build, so recognition output may differ slightly from arm64. Other MLKit products (FaceDetection, DigitalInk, BarcodeScanning, etc.) are slice/link-ready only and not runtime-verified.
+3. **Mac Catalyst and native macOS are community workarounds**: Google does not officially list either as supported. On native macOS (arm64 native + x86_64 Rosetta), TextRecognition has been runtime-tested with Latin, Chinese, Japanese, Korean, and Devanagari models, plus DigitalInkRecognition + MLKitMDD (downloaded the English model via `ModelManager` from dl.google.com to 10/10 and recognized an ink stroke into candidates). Catalyst (arm64 native + x86_64 Rosetta) has been runtime-tested with all five TextRecognition models plus DigitalInkRecognition + MLKitMDD; the iOS simulator was runtime-tested with TextRecognition Latin + Chinese (other language packs and DigitalInk were not separately regressed on the iOS simulator). GL/GPU paths are stubbed as unsupported while OCR runs on CPU/XNNPACK. The x86_64 Catalyst/macOS slices are retagged x86_64 simulator builds, so recognition output may differ slightly from arm64.
+4. **The native macOS UIKit shim is thin**: it only covers symbols used by the MLKit OCR path; other MLKit products or future versions referencing additional UIKit APIs would need more methods in `Shims/UIKit/UIKitShim.mm`. It does not register a module named `UIKit`, so host macOS code cannot `import UIKit`; wrap `CGImage` with the shim's `UIImage(cgImage:)` instead.
+5. **Other MLKit products**: MLKitMDD and MLKitDigitalInkRecognition (in this repo) now include `macos-arm64_x86_64` slices and have been runtime-verified (model download + recognition). FaceDetection, BarcodeScanning, etc. are not bundled in this repo and are untested; adding them would require the same slicing plus any missing UIKit selectors in the shim.
 
 ## Attribution & License
 
@@ -264,10 +338,12 @@ This project applies platform patches (LC_BUILD_VERSION modification) to enable 
 |   +-- Podfile                      # CocoaPods config template
 |   +-- MLKitCommon/
 |   |   +-- MLKitCommon.podspec      # Binary podspec linking MLKitCommon framework and MLKitAbseilStubs
-|   |   +-- MLKitCommon.xcframework/ # Fat framework with arm64 sim slice
+|   |   +-- MLKitCommon.xcframework/ # Device/simulator/Catalyst/native macOS slices
 |   +-- MLKitAbseilStubs/
-|   |   +-- MLKitAbseilStubs.podspec # Source podspec for stubs
-|   |   +-- AbseilStubs.mm           # Stub implementation file
+|   |   +-- MLKitAbseilStubs.podspec # Source podspec for stubs + macOS UIKit shim
+|   |   +-- AbseilStubs.mm           # Abseil/GULOSLog/OpenGLES stubs + NSBundle hook
+|   |   +-- Shims/UIKit/UIKit.h      # Native macOS minimal UIKit header (UIImage/UIApplication/UIDevice/NSValue category)
+|   |   +-- Shims/UIKit/UIKitShim.mm # Native macOS UIKit compatibility shim implementation
 |   +-- MLImage/
 |   |   +-- MLImage.podspec
 |   |   +-- MLImage.xcframework/

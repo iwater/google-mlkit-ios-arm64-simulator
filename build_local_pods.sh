@@ -1,11 +1,11 @@
 #!/bin/bash
 # =============================================================================
-# Google ML Kit arm64 iOS 模拟器 / Mac Catalyst 适配构建脚本
+# Google ML Kit arm64 iOS 模拟器 / Mac Catalyst / 原生 macOS 适配构建脚本
 # =============================================================================
 # 功能：将 MLKit framework 改造为 xcframework，同时支持
-#       arm64 真机 + arm64/x86_64 模拟器 + arm64/x86_64 Mac Catalyst
+#       arm64 真机 + arm64/x86_64 模拟器 + arm64/x86_64 Mac Catalyst + arm64/x86_64 原生 macOS
 # 原理：修改 Mach-O 的 LC_BUILD_VERSION platform 字段
-#       （IOS=2 → IOSSIMULATOR=7 / MACCATALYST=6）
+#       （IOS=2 → IOSSIMULATOR=7 / MACCATALYST=6 / MACOS=1）
 # 兼容：Intel Mac（vtool）和 arm64 Mac（python3 fallback）
 # =============================================================================
 
@@ -14,16 +14,18 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BUILD_DIR="${SCRIPT_DIR}/LocalPods"
 DEVICE_PLATFORM=2    # PLATFORM_IOS
+MACOS_PLATFORM=1     # PLATFORM_MACOS
 CATALYST_PLATFORM=6  # PLATFORM_MACCATALYST
 SIM_PLATFORM=7       # PLATFORM_IOSSIMULATOR
 MIN_IOS="15.5"
+MIN_MACOS="13.0"
 DEBUG="${DEBUG:-0}"
 
 GENERATE_SPECS="${GENERATE_SPECS:-1}"
 SPECS_DIR="${SPECS_DIR:-${SCRIPT_DIR}/Specs}"
 GITHUB_USER="${GITHUB_USER:-iwater}"
 GITHUB_REPO="${GITHUB_REPO:-google-mlkit-ios-arm64-simulator}"
-GITHUB_TAG="${GITHUB_TAG:-v1.0.2}"
+GITHUB_TAG="${GITHUB_TAG:-v1.0.3}"
 
 PACK_RELEASES="${PACK_RELEASES:-1}"
 RELEASES_DIR="${RELEASES_DIR:-${SCRIPT_DIR}/Releases}"
@@ -39,9 +41,13 @@ debug_log() { [[ "$DEBUG" == "1" ]] && echo "[DEBUG] $*" >&2 || true; }
 patch_platform() {
   local input="$1" output="$2" platform="$3" arch="$4"
   local tmpout="${output}.tmp"
+  local min_ver="$MIN_IOS"
+  if [[ "$platform" == "$MACOS_PLATFORM" ]]; then
+    min_ver="$MIN_MACOS"
+  fi
 
   # 策略1: vtool -replace
-  if timeout 10 vtool -arch "$arch" -set-build-version "$platform" "$MIN_IOS" "$MIN_IOS" \
+  if timeout 10 vtool -arch "$arch" -set-build-version "$platform" "$min_ver" "$min_ver" \
     -replace -output "$tmpout" "$input" 2>/dev/null; then
     mv "$tmpout" "$output"
     debug_log "    patch_platform: vtool -replace OK"
@@ -50,7 +56,7 @@ patch_platform() {
   rm -f "$tmpout"
 
   # 策略2: vtool 无 -replace
-  if timeout 10 vtool -arch "$arch" -set-build-version "$platform" "$MIN_IOS" "$MIN_IOS" \
+  if timeout 10 vtool -arch "$arch" -set-build-version "$platform" "$min_ver" "$min_ver" \
     -output "$tmpout" "$input" 2>/dev/null; then
     mv "$tmpout" "$output"
     debug_log "    patch_platform: vtool (no replace) OK"
@@ -81,12 +87,19 @@ while i < end - 8:
     if cmdsize < 8 or i + cmdsize > end:
         break
     if cmd == 0x32:
+        min_ver = sys.argv[4] if len(sys.argv) > 4 else "15.5"
+        parts = [int(x) for x in min_ver.split('.')]
+        while len(parts) < 3:
+            parts.append(0)
+        min_packed = (parts[0] << 16) | (parts[1] << 8) | parts[2]
         struct.pack_into('<I', data, i + 8, platform_val)
+        struct.pack_into('<I', data, i + 12, min_packed)
+        struct.pack_into('<I', data, i + 16, min_packed)
         open(sys.argv[3], 'wb').write(data)
         sys.exit(0)
     i += cmdsize
 sys.exit(1)
-" "$input" "$platform" "$output" 2>/dev/null; then
+" "$input" "$platform" "$output" "$min_ver" 2>/dev/null; then
       debug_log "    patch_platform: python3 modify OK"
       return 0
     fi
@@ -128,14 +141,19 @@ gap = first_seg_offset - cmds_end
 if gap < new_cmd_size:
     sys.exit(1)
 # 写入新的 LC_BUILD_VERSION
-new_cmd = struct.pack('<IIIIII', 0x32, new_cmd_size, platform_val, 0x000f0000, 0x000f0000, 0)
+min_ver = sys.argv[4] if len(sys.argv) > 4 else "15.0"
+parts = [int(x) for x in min_ver.split('.')]
+while len(parts) < 3:
+    parts.append(0)
+min_packed = (parts[0] << 16) | (parts[1] << 8) | parts[2]
+new_cmd = struct.pack('<IIIIII', 0x32, new_cmd_size, platform_val, min_packed, min_packed, 0)
 data[cmds_end:cmds_end + new_cmd_size] = new_cmd
 # 更新 header: ncmds + 1, sizeofcmds + new_cmd_size
 struct.pack_into('<I', data, 16, ncmds + 1)
 struct.pack_into('<I', data, 20, sizeofcmds + new_cmd_size)
 open(sys.argv[3], 'wb').write(data)
 sys.exit(0)
-" "$input" "$platform" "$output" 2>/dev/null; then
+" "$input" "$platform" "$output" "$min_ver" 2>/dev/null; then
       debug_log "    patch_platform: python3 INSERT OK"
       return 0
     fi
@@ -230,22 +248,27 @@ build_xcframework() {
 
   local work="${BUILD_DIR}/.xcwork_${name}"
   rm -rf "$work"
-  mkdir -p "$work/device" "$work/sim_arm64" "$work/sim_x86" "$work/catalyst_arm64" "$work/catalyst_x86"
+  mkdir -p "$work/device" "$work/sim_arm64" "$work/sim_x86" "$work/catalyst_arm64" "$work/catalyst_x86" "$work/macos_arm64" "$work/macos_x86"
 
   cp -R "$fw_dir" "$work/device/${name}.framework"
   cp -R "$fw_dir" "$work/sim_arm64/${name}.framework"
   cp -R "$fw_dir" "$work/sim_x86/${name}.framework"
   cp -R "$fw_dir" "$work/catalyst_arm64/${name}.framework"
   cp -R "$fw_dir" "$work/catalyst_x86/${name}.framework"
+  cp -R "$fw_dir" "$work/macos_arm64/${name}.framework"
+  cp -R "$fw_dir" "$work/macos_x86/${name}.framework"
 
   local device_binary="$work/device/${name}.framework/${name}"
   local sim_arm64_binary="$work/sim_arm64/${name}.framework/${name}"
   local sim_x86_binary="$work/sim_x86/${name}.framework/${name}"
   local catalyst_arm64_binary="$work/catalyst_arm64/${name}.framework/${name}"
   local catalyst_x86_binary="$work/catalyst_x86/${name}.framework/${name}"
+  local macos_arm64_binary="$work/macos_arm64/${name}.framework/${name}"
+  local macos_x86_binary="$work/macos_x86/${name}.framework/${name}"
 
   local build_device=false build_sim_arm64=false build_sim_x86=false
   local build_catalyst_arm64=false build_catalyst_x86=false
+  local build_macos_arm64=false build_macos_x86=false
 
   if echo "$file_type" | grep -q "universal"; then
     log "  $name: fat binary"
@@ -259,11 +282,9 @@ build_xcframework() {
     has_platform=$(otool -l "$tmp_arm64" | grep -c "LC_BUILD_VERSION\|LC_VERSION_MIN" || true)
 
     if [[ "$has_platform" -gt 0 ]]; then
-      # 有 platform info：原始 arm64 已是真机切片
       cp "$tmp_arm64" "$device_binary"
       build_device=true
     else
-      # 无 platform info（如 MLKitTextRecognitionCommon 的单 object）：device 需插入 platform=2
       patch_platform "$tmp_arm64" "$device_binary" "$DEVICE_PLATFORM" "arm64" || cp "$tmp_arm64" "$device_binary"
       build_device=true
     fi
@@ -281,18 +302,32 @@ build_xcframework() {
     cp "$tmp_x86" "$sim_x86_binary"
     build_sim_x86=true
 
-    # Mac Catalyst arm64：与模拟器 arm64 同一份 arm64 二进制，platform -> 6
+    # Mac Catalyst arm64：platform -> 6
     if patch_slice "$tmp_arm64" "$catalyst_arm64_binary" "$CATALYST_PLATFORM" "arm64"; then
       build_catalyst_arm64=true
     else
       log "  $name: catalyst arm64 patch failed, skipping catalyst slice"
     fi
 
-    # Mac Catalyst x86_64：原始 x86_64 模拟器切片 platform=7 -> 6
+    # Mac Catalyst x86_64：platform 7 -> 6
     if patch_slice "$tmp_x86" "$catalyst_x86_binary" "$CATALYST_PLATFORM" "x86_64"; then
       build_catalyst_x86=true
     else
       log "  $name: catalyst x86_64 patch failed, skipping x86_64 catalyst slice"
+    fi
+
+    # 原生 macOS arm64：真机切片 platform 2 -> 1
+    if patch_slice "$tmp_arm64" "$macos_arm64_binary" "$MACOS_PLATFORM" "arm64"; then
+      build_macos_arm64=true
+    else
+      log "  $name: macos arm64 patch failed, skipping macos slice"
+    fi
+
+    # 原生 macOS x86_64：模拟器切片 platform 7 -> 1
+    if patch_slice "$tmp_x86" "$macos_x86_binary" "$MACOS_PLATFORM" "x86_64"; then
+      build_macos_x86=true
+    else
+      log "  $name: macos x86_64 patch failed, skipping x86_64 macos slice"
     fi
 
     rm -f "$tmp_arm64" "$tmp_x86"
@@ -316,6 +351,11 @@ build_xcframework() {
       else
         log "  $name: catalyst arm64 patch failed, skipping catalyst slice"
       fi
+      if patch_slice "$original" "$macos_arm64_binary" "$MACOS_PLATFORM" "arm64"; then
+        build_macos_arm64=true
+      else
+        log "  $name: macos arm64 patch failed, skipping macos slice"
+      fi
     else
       log "  $name: single $arch Mach-O"
       cp "$original" "$device_binary"
@@ -326,6 +366,11 @@ build_xcframework() {
         build_catalyst_x86=true
       else
         log "  $name: catalyst x86_64 patch failed, skipping x86_64 catalyst slice"
+      fi
+      if patch_slice "$original" "$macos_x86_binary" "$MACOS_PLATFORM" "x86_64"; then
+        build_macos_x86=true
+      else
+        log "  $name: macos x86_64 patch failed, skipping x86_64 macos slice"
       fi
     fi
   fi
@@ -350,6 +395,16 @@ build_xcframework() {
     build_catalyst_x86=false
   fi
 
+  # 合并 macOS 架构
+  if $build_macos_arm64 && $build_macos_x86; then
+    log "  $name: merging macos arm64 + x86_64"
+    lipo -create "$macos_arm64_binary" "$macos_x86_binary" -output "${macos_arm64_binary}.fat"
+    mv "${macos_arm64_binary}.fat" "$macos_arm64_binary"
+    rm -f "$macos_x86_binary"
+    rm -rf "$work/macos_x86"
+    build_macos_x86=false
+  fi
+
   # 创建 xcframework
   local xcfw="${BUILD_DIR}/${name}/${name}.xcframework"
   rm -rf "$xcfw"
@@ -360,6 +415,8 @@ build_xcframework() {
   $build_sim_x86          && cmd+=" -framework $work/sim_x86/${name}.framework"
   $build_catalyst_arm64   && cmd+=" -framework $work/catalyst_arm64/${name}.framework"
   $build_catalyst_x86     && cmd+=" -framework $work/catalyst_x86/${name}.framework"
+  $build_macos_arm64      && cmd+=" -framework $work/macos_arm64/${name}.framework"
+  $build_macos_x86        && cmd+=" -framework $work/macos_x86/${name}.framework"
   cmd+=" -output $xcfw"
 
   eval "$cmd" 2>&1
@@ -380,14 +437,17 @@ generate_podspec() {
       echo "Pod::Spec.new do |s|"
       echo "  s.name         = \"MLKitAbseilStubs\""
       echo "  s.version      = \"${version}\""
-      echo "  s.summary      = \"Abseil Stubs for arm64 simulator / Mac Catalyst\""
+      echo "  s.summary      = \"Abseil Stubs for arm64 simulator / Mac Catalyst / macOS\""
       echo "  s.homepage     = \"https://developers.google.com/ml-kit/guides\""
       echo "  s.license      = { :type => \"Copyright\", :text => \"Copyright 2025 Google LLC\" }"
       echo "  s.author       = { \"Google\" => \"cocoapods@google.com\" }"
-      echo "  s.platform     = :ios, \"15.5\""
+      echo "  s.platforms    = { :ios => \"15.5\", :osx => \"13.0\" }"
       echo "  s.source       = { :path => \".\" }"
-      echo "  s.source_files = \"AbseilStubs.mm\""
+      echo "  s.source_files = [\"AbseilStubs.mm\", \"Shims/UIKit/UIKitShim.mm\", \"Shims/UIKit/UIKit.h\"]"
+      echo "  s.osx.public_header_files = [\"Shims/UIKit/UIKit.h\"]"
+      echo "  s.osx.header_mappings_dir = \"Shims\""
       echo "  s.libraries    = [\"c++\"]"
+      echo "  s.osx.frameworks = [\"Foundation\", \"CoreGraphics\", \"CoreVideo\", \"ImageIO\"]"
       echo "end"
     } > "${pod_dir}/MLKitAbseilStubs.podspec"
     log "  MLKitAbseilStubs: -> MLKitAbseilStubs.podspec"
@@ -419,16 +479,19 @@ generate_podspec() {
     echo "Pod::Spec.new do |s|"
     echo "  s.name         = \"${name}\""
     echo "  s.version      = \"${version}\""
-    echo "  s.summary      = \"${name} - patched for arm64 simulator & Mac Catalyst\""
+    echo "  s.summary      = \"${name} - patched for arm64 simulator, Mac Catalyst & macOS\""
     echo "  s.homepage     = \"https://developers.google.com/ml-kit/guides\""
     echo "  s.license      = { :type => \"Copyright\", :text => \"Copyright 2025 Google LLC\" }"
     echo "  s.author       = { \"Google\" => \"cocoapods@google.com\" }"
-    echo "  s.platform     = :ios, \"15.5\""
+    echo "  s.platforms    = { :ios => \"15.5\", :osx => \"13.0\" }"
     echo "  s.swift_version = \"5.7\""
     echo "  s.source       = { :path => \".\" }"
     echo "  s.vendored_frameworks = \"${name}.xcframework\""
     [[ -n "$res_bundle_name" && -d "${pod_dir}/Resources/${res_bundle_name}.bundle" ]] && echo "  s.resources = [\"Resources/${res_bundle_name}.bundle\"]"
-    [[ -n "$fw_list" ]] && echo "  s.frameworks = [$(echo "$fw_list" | sed 's/[^ ]*/"&"/g' | sed 's/ /, /g')]"
+    local osx_fw_list
+    osx_fw_list=$(echo " $fw_list " | sed 's/ UIKit / /g' | sed 's/^ *//;s/ *$//')
+    [[ -n "$fw_list" ]] && echo "  s.ios.frameworks = [$(echo "$fw_list" | sed 's/[^ ]*/"&"/g' | sed 's/ /, /g')]"
+    [[ -n "$osx_fw_list" ]] && echo "  s.osx.frameworks = [$(echo "$osx_fw_list" | sed 's/[^ ]*/"&"/g' | sed 's/ /, /g')]"
     [[ -n "$lib_list" ]] && echo "  s.libraries  = [$(echo "$lib_list" | sed 's/[^ ]*/"&"/g' | sed 's/ /, /g')]"
     case "$name" in
       MLKitCommon)
@@ -480,14 +543,17 @@ generate_spec_repo_podspec() {
       echo "Pod::Spec.new do |s|"
       echo "  s.name         = \"MLKitAbseilStubs\""
       echo "  s.version      = \"${version}\""
-      echo "  s.summary      = \"Abseil Stubs for arm64 simulator / Mac Catalyst\""
+      echo "  s.summary      = \"Abseil Stubs for arm64 simulator / Mac Catalyst / macOS\""
       echo "  s.homepage     = \"https://developers.google.com/ml-kit/guides\""
       echo "  s.license      = { :type => \"Copyright\", :text => \"Copyright 2025 Google LLC\" }"
       echo "  s.author       = { \"Google\" => \"cocoapods@google.com\" }"
-      echo "  s.platform     = :ios, \"15.5\""
+      echo "  s.platforms    = { :ios => \"15.5\", :osx => \"13.0\" }"
       echo "  s.source       = { :http => \"https://github.com/${GITHUB_USER}/${GITHUB_REPO}/releases/download/${GITHUB_TAG}/MLKitCommon.xcframework.zip\" }"
-      echo "  s.source_files = \"AbseilStubs.mm\""
+      echo "  s.source_files = [\"AbseilStubs.mm\", \"Shims/UIKit/UIKitShim.mm\", \"Shims/UIKit/UIKit.h\"]"
+      echo "  s.osx.public_header_files = [\"Shims/UIKit/UIKit.h\"]"
+      echo "  s.osx.header_mappings_dir = \"Shims\""
       echo "  s.libraries    = [\"c++\"]"
+      echo "  s.osx.frameworks = [\"Foundation\", \"CoreGraphics\", \"CoreVideo\", \"ImageIO\"]"
       echo "end"
     } > "${spec_dir}/MLKitAbseilStubs.podspec"
     log "  MLKitAbseilStubs spec: -> ${spec_dir}/MLKitAbseilStubs.podspec"
@@ -521,16 +587,19 @@ generate_spec_repo_podspec() {
     echo "Pod::Spec.new do |s|"
     echo "  s.name         = \"${name}\""
     echo "  s.version      = \"${version}\""
-    echo "  s.summary      = \"${name} - patched for arm64 simulator & Mac Catalyst\""
+    echo "  s.summary      = \"${name} - patched for arm64 simulator, Mac Catalyst & macOS\""
     echo "  s.homepage     = \"https://developers.google.com/ml-kit/guides\""
     echo "  s.license      = { :type => \"Copyright\", :text => \"Copyright 2025 Google LLC\" }"
     echo "  s.author       = { \"Google\" => \"cocoapods@google.com\" }"
-    echo "  s.platform     = :ios, \"15.5\""
+    echo "  s.platforms    = { :ios => \"15.5\", :osx => \"13.0\" }"
     echo "  s.swift_version = \"5.7\""
     echo "  s.source       = { :http => \"https://github.com/${GITHUB_USER}/${GITHUB_REPO}/releases/download/${GITHUB_TAG}/${name}.xcframework.zip\" }"
     echo "  s.vendored_frameworks = \"${name}.xcframework\""
     [[ -n "$res_bundle_name" ]] && echo "  s.resources = [\"Resources/${res_bundle_name}.bundle\"]"
-    [[ -n "$fw_list" ]] && echo "  s.frameworks = [$(echo "$fw_list" | sed 's/[^ ]*/"&"/g' | sed 's/ /, /g')]"
+    local osx_fw_list
+    osx_fw_list=$(echo " $fw_list " | sed 's/ UIKit / /g' | sed 's/^ *//;s/ *$//')
+    [[ -n "$fw_list" ]] && echo "  s.ios.frameworks = [$(echo "$fw_list" | sed 's/[^ ]*/"&"/g' | sed 's/ /, /g')]"
+    [[ -n "$osx_fw_list" ]] && echo "  s.osx.frameworks = [$(echo "$osx_fw_list" | sed 's/[^ ]*/"&"/g' | sed 's/ /, /g')]"
     [[ -n "$lib_list" ]] && echo "  s.libraries  = [$(echo "$lib_list" | sed 's/[^ ]*/"&"/g' | sed 's/ /, /g')]"
     case "$name" in
       MLKitCommon)
@@ -637,15 +706,19 @@ main() {
   cat > "${BUILD_DIR}/MLKitAbseilStubs/AbseilStubs.mm" <<'EOF'
 #import <TargetConditionals.h>
 
-#if (TARGET_OS_SIMULATOR && defined(__arm64__)) || TARGET_OS_MACCATALYST
+// 原生 macOS（AppKit 目标；Catalyst 下 TARGET_OS_OSX=0、TARGET_OS_MACCATALYST=1）
+#define MLK_NATIVE_MACOS (TARGET_OS_OSX && !TARGET_OS_MACCATALYST)
+
+#if (TARGET_OS_SIMULATOR && defined(__arm64__)) || TARGET_OS_MACCATALYST || MLK_NATIVE_MACOS
 
 #import <Foundation/Foundation.h>
 #import <os/log.h>
 #import <string>
 #include <stdarg.h>
 
-#if !TARGET_OS_MACCATALYST
-// Catalyst 的 GoogleUtilities 自带 GULOSLogBasic/GULOSLogError 实现，不重复定义
+#if TARGET_OS_SIMULATOR
+// 只有 arm64 模拟器需要这里的 GULOSLog 桩；Catalyst / 原生 macOS / 真机上
+// GoogleUtilities 自带 GULOSLogBasic/GULOSLogError 实现，静态链接时重复定义
 extern "C" {
 
 void GULOSLogBasic(int level, const char *tag, const char *format, ...) {
@@ -665,7 +738,7 @@ void GULOSLogError(const char *format, ...) {
 }
 
 } // extern "C"
-#endif // !TARGET_OS_MACCATALYST
+#endif // TARGET_OS_SIMULATOR
 
 namespace MLKITx_absl {
 
@@ -757,9 +830,9 @@ void ClearLogBacktraceLocation() {}
 #endif
 
 // =============================================================================
-// Mac Catalyst 适配（arm64 与 x86_64 都编译）
+// Mac Catalyst / 原生 macOS 适配（arm64 与 x86_64 都编译；原生 macOS 见 UIKit shim pod）
 // =============================================================================
-#if TARGET_OS_MACCATALYST
+#if TARGET_OS_MACCATALYST || MLK_NATIVE_MACOS
 #import <Foundation/Foundation.h>
 #import <CoreVideo/CoreVideo.h>
 #import <objc/runtime.h>
@@ -818,11 +891,371 @@ static void MLKCatalystInstallBundleHook(void) {
         gMLKOriginalBundleForClass = method_setImplementation(method, (IMP)MLKBundleForClass);
     }
 }
-#endif // TARGET_OS_MACCATALYST
+#endif // TARGET_OS_MACCATALYST || MLK_NATIVE_MACOS
 EOF
 
   # 同时也拷贝一份到 MLKitCommon，以便一同被 pack_release_zip 压缩进 zip 文件中
   cp "${BUILD_DIR}/MLKitAbseilStubs/AbseilStubs.mm" "${BUILD_DIR}/MLKitCommon/AbseilStubs.mm"
+
+  log "  UIKit: writing minimal UIKit compatibility shim for native macOS"
+  mkdir -p "${BUILD_DIR}/MLKitAbseilStubs/Shims/UIKit"
+  cat > "${BUILD_DIR}/MLKitAbseilStubs/Shims/UIKit/UIKit.h" <<'EOF'
+// 极简 UIKit 兼容层（仅原生 macOS target 使用，提供 MLKit 引用到的最小 UIKit 符号）
+#import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+typedef NS_ENUM(NSInteger, UIImageOrientation) {
+    UIImageOrientationUp = 0,
+    UIImageOrientationDown = 1,
+    UIImageOrientationLeft = 2,
+    UIImageOrientationRight = 3,
+    UIImageOrientationUpMirrored = 4,
+    UIImageOrientationDownMirrored = 5,
+    UIImageOrientationLeftMirrored = 6,
+    UIImageOrientationRightMirrored = 7,
+};
+
+typedef NSUInteger UIBackgroundTaskIdentifier;
+
+@class UIImage;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+extern const UIBackgroundTaskIdentifier UIBackgroundTaskInvalid;
+extern NSNotificationName const UIApplicationDidEnterBackgroundNotification;
+extern NSNotificationName const UIApplicationDidReceiveMemoryWarningNotification;
+extern NSNotificationName const UIApplicationWillEnterForegroundNotification;
+extern NSNotificationName const UIApplicationWillTerminateNotification;
+extern NSNotificationName const UIApplicationDidBecomeActiveNotification;
+NSData * _Nullable UIImagePNGRepresentation(UIImage *image);
+NSData * _Nullable UIImageJPEGRepresentation(UIImage *image, CGFloat compressionQuality);
+
+#ifdef __cplusplus
+}
+#endif
+
+@interface UIImage : NSObject
+@property(nonatomic, readonly, nullable) CGImageRef CGImage;
+@property(nonatomic, readonly) UIImageOrientation imageOrientation;
+@property(nonatomic, readonly) CGFloat scale;
+@property(nonatomic, readonly) CGSize size;
+- (nullable instancetype)initWithCGImage:(CGImageRef)cgImage;
+- (instancetype)initWithCGImage:(CGImageRef)cgImage orientation:(UIImageOrientation)orientation scale:(CGFloat)scale NS_DESIGNATED_INITIALIZER;
+- (instancetype)initWithCGImage:(CGImageRef)cgImage scale:(CGFloat)scale orientation:(UIImageOrientation)orientation;
++ (nullable instancetype)imageWithCGImage:(CGImageRef)cgImage;
++ (nullable instancetype)imageWithCGImage:(CGImageRef)cgImage scale:(CGFloat)scale orientation:(UIImageOrientation)orientation;
+@end
+
+typedef NS_ENUM(NSInteger, UIUserInterfaceIdiom) {
+    UIUserInterfaceIdiomUnspecified = -1,
+    UIUserInterfaceIdiomPhone = 0,
+    UIUserInterfaceIdiomPad = 1,
+    UIUserInterfaceIdiomTV = 2,
+    UIUserInterfaceIdiomCarPlay = 3,
+    UIUserInterfaceIdiomMac = 5,
+};
+
+typedef NS_ENUM(NSInteger, UIDeviceBatteryState) {
+    UIDeviceBatteryStateUnknown = 0,
+    UIDeviceBatteryStateUnplugged = 1,
+    UIDeviceBatteryStateCharging = 2,
+    UIDeviceBatteryStateFull = 3,
+};
+
+@interface UIDevice : NSObject
++ (UIDevice *)currentDevice;
+@property(nonatomic, readonly) NSString *name;
+@property(nonatomic, readonly) NSString *model;
+@property(nonatomic, readonly) NSString *systemName;
+@property(nonatomic, readonly) NSString *systemVersion;
+@property(nonatomic, readonly, nullable) NSUUID *identifierForVendor;
+@property(nonatomic, readonly) UIUserInterfaceIdiom userInterfaceIdiom;
+@property(nonatomic, getter=isBatteryMonitoringEnabled) BOOL batteryMonitoringEnabled;
+@property(nonatomic, readonly) UIDeviceBatteryState batteryState;
+@property(nonatomic, readonly) float batteryLevel;
+@end
+
+typedef NS_ENUM(NSInteger, UIApplicationState) {
+    UIApplicationStateActive = 0,
+    UIApplicationStateInactive = 1,
+    UIApplicationStateBackground = 2,
+};
+
+@interface UIApplication : NSObject
++ (UIApplication *)sharedApplication;
+@property(nonatomic, readonly) UIApplicationState applicationState;
+@property(nonatomic, readonly) NSTimeInterval backgroundTimeRemaining;
+- (UIBackgroundTaskIdentifier)beginBackgroundTaskWithExpirationHandler:(nullable void (^)(void))handler;
+- (UIBackgroundTaskIdentifier)beginBackgroundTaskWithName:(nullable NSString *)taskName expirationHandler:(nullable void (^)(void))handler;
+- (void)endBackgroundTask:(UIBackgroundTaskIdentifier)identifier;
+@end
+
+NS_ASSUME_NONNULL_END
+EOF
+  cat > "${BUILD_DIR}/MLKitAbseilStubs/Shims/UIKit/UIKitShim.mm" <<'EOF'
+#import <TargetConditionals.h>
+#if TARGET_OS_OSX && !TARGET_OS_MACCATALYST
+// 原生 macOS 上 MLKit 预编译产物引用到的 UIKit 符号的最小实现。
+// 仅提供 OCR 流程需要的 UIImage（CGImage 包装）、后台任务 no-op、设备信息与通知名常量。
+#import "UIKit.h"
+#import <ImageIO/ImageIO.h>
+#import <stdlib.h>
+
+const UIBackgroundTaskIdentifier UIBackgroundTaskInvalid = NSUIntegerMax;
+
+NSNotificationName const UIApplicationDidEnterBackgroundNotification = @"UIApplicationDidEnterBackgroundNotification";
+NSNotificationName const UIApplicationDidReceiveMemoryWarningNotification = @"UIApplicationDidReceiveMemoryWarningNotification";
+NSNotificationName const UIApplicationWillEnterForegroundNotification = @"UIApplicationWillEnterForegroundNotification";
+NSNotificationName const UIApplicationWillTerminateNotification = @"UIApplicationWillTerminateNotification";
+NSNotificationName const UIApplicationDidBecomeActiveNotification = @"UIApplicationDidBecomeActiveNotification";
+
+@implementation UIImage {
+    CGImageRef _cgImage;
+    UIImageOrientation _imageOrientation;
+    CGFloat _scale;
+}
+
+- (instancetype)initWithCGImage:(CGImageRef)cgImage orientation:(UIImageOrientation)orientation scale:(CGFloat)scale {
+    if (cgImage == NULL) {
+        return nil;
+    }
+    self = [super init];
+    if (self) {
+        _cgImage = CGImageRetain(cgImage);
+        _imageOrientation = orientation;
+        _scale = scale > 0 ? scale : 1.0;
+    }
+    return self;
+}
+
+- (instancetype)initWithCGImage:(CGImageRef)cgImage {
+    return [self initWithCGImage:cgImage orientation:UIImageOrientationUp scale:1.0];
+}
+
+- (instancetype)initWithCGImage:(CGImageRef)cgImage scale:(CGFloat)scale orientation:(UIImageOrientation)orientation {
+    return [self initWithCGImage:cgImage orientation:orientation scale:scale];
+}
+
++ (instancetype)imageWithCGImage:(CGImageRef)cgImage {
+    return [[self alloc] initWithCGImage:cgImage];
+}
+
++ (instancetype)imageWithCGImage:(CGImageRef)cgImage scale:(CGFloat)scale orientation:(UIImageOrientation)orientation {
+    return [[self alloc] initWithCGImage:cgImage orientation:orientation scale:scale];
+}
+
+- (void)dealloc {
+    if (_cgImage != NULL) {
+        CGImageRelease(_cgImage);
+    }
+}
+
+- (CGImageRef)CGImage {
+    return _cgImage;
+}
+
+- (UIImageOrientation)imageOrientation {
+    return _imageOrientation;
+}
+
+- (CGFloat)scale {
+    return _scale;
+}
+
+- (CGSize)size {
+    if (_cgImage == NULL) {
+        return CGSizeZero;
+    }
+    return CGSizeMake(CGImageGetWidth(_cgImage) / _scale, CGImageGetHeight(_cgImage) / _scale);
+}
+
+@end
+
+static NSData *MLKEncodeImage(UIImage *image, CFStringRef type, BOOL isJPEG, CGFloat quality) {
+    CGImageRef cgImage = image.CGImage;
+    if (cgImage == NULL) {
+        return nil;
+    }
+    NSMutableData *data = [NSMutableData data];
+    CGImageDestinationRef destination = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data, type, 1, NULL);
+    if (destination == NULL) {
+        return nil;
+    }
+    NSDictionary *properties = nil;
+    if (isJPEG) {
+        properties = @{ (__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @(quality) };
+    }
+    CGImageDestinationAddImage(destination, cgImage, (__bridge CFDictionaryRef)properties);
+    BOOL ok = CGImageDestinationFinalize(destination);
+    CFRelease(destination);
+    return ok ? data : nil;
+}
+
+NSData *UIImagePNGRepresentation(UIImage *image) {
+    return MLKEncodeImage(image, CFSTR("public.png"), NO, 1.0);
+}
+
+NSData *UIImageJPEGRepresentation(UIImage *image, CGFloat compressionQuality) {
+    return MLKEncodeImage(image, CFSTR("public.jpeg"), YES, compressionQuality);
+}
+
+@implementation UIDevice
+
++ (UIDevice *)currentDevice {
+    static UIDevice *device;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        device = [[self alloc] init];
+    });
+    return device;
+}
+
+- (NSString *)name {
+    return NSProcessInfo.processInfo.hostName;
+}
+
+- (NSString *)model {
+    return @"Mac";
+}
+
+- (NSString *)systemName {
+    return @"macOS";
+}
+
+- (NSString *)systemVersion {
+    NSOperatingSystemVersion version = NSProcessInfo.processInfo.operatingSystemVersion;
+    return [NSString stringWithFormat:@"%ld.%ld.%ld", (long)version.majorVersion, (long)version.minorVersion, (long)version.patchVersion];
+}
+
+- (NSUUID *)identifierForVendor {
+    static NSUUID *uuid;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        uuid = [NSUUID UUID];
+    });
+    return uuid;
+}
+
+- (UIUserInterfaceIdiom)userInterfaceIdiom {
+    return UIUserInterfaceIdiomMac;
+}
+
+- (BOOL)isBatteryMonitoringEnabled {
+    return NO;
+}
+
+- (void)setBatteryMonitoringEnabled:(BOOL)enabled {
+}
+
+- (UIDeviceBatteryState)batteryState {
+    return UIDeviceBatteryStateUnplugged;
+}
+
+- (float)batteryLevel {
+    return 1.0f;
+}
+
+@end
+
+@implementation UIApplication
+
++ (UIApplication *)sharedApplication {
+    static UIApplication *application;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        application = [[self alloc] init];
+    });
+    return application;
+}
+
+- (UIApplicationState)applicationState {
+    return UIApplicationStateActive;
+}
+
+- (NSTimeInterval)backgroundTimeRemaining {
+    return 30.0;
+}
+
+- (UIBackgroundTaskIdentifier)beginBackgroundTaskWithExpirationHandler:(void (^)(void))handler {
+    static NSUInteger nextTaskID = 1;
+    @synchronized (self) {
+        return (UIBackgroundTaskIdentifier)(nextTaskID++);
+    }
+}
+
+- (UIBackgroundTaskIdentifier)beginBackgroundTaskWithName:(NSString *)taskName expirationHandler:(void (^)(void))handler {
+    return [self beginBackgroundTaskWithExpirationHandler:handler];
+}
+
+- (void)endBackgroundTask:(UIBackgroundTaskIdentifier)identifier {
+}
+
+@end
+
+
+// iPhoneOS 上 UIKit 给 NSValue 增加了 CG 几何类型分类；macOS Foundation 没有这些选择器
+@implementation NSValue (MLKUIKitGeometry)
+
++ (NSValue *)valueWithCGPoint:(CGPoint)point {
+    return [NSValue valueWithBytes:&point objCType:@encode(CGPoint)];
+}
+
++ (NSValue *)valueWithCGSize:(CGSize)size {
+    return [NSValue valueWithBytes:&size objCType:@encode(CGSize)];
+}
+
++ (NSValue *)valueWithCGRect:(CGRect)rect {
+    return [NSValue valueWithBytes:&rect objCType:@encode(CGRect)];
+}
+
++ (NSValue *)valueWithCGAffineTransform:(CGAffineTransform)transform {
+    return [NSValue valueWithBytes:&transform objCType:@encode(CGAffineTransform)];
+}
+
+- (CGPoint)CGPointValue {
+    CGPoint point = CGPointZero;
+    if (strcmp(self.objCType, @encode(CGPoint)) == 0) {
+        [self getValue:&point size:sizeof(point)];
+    }
+    return point;
+}
+
+- (CGSize)CGSizeValue {
+    CGSize size = CGSizeZero;
+    if (strcmp(self.objCType, @encode(CGSize)) == 0) {
+        [self getValue:&size size:sizeof(size)];
+    }
+    return size;
+}
+
+- (CGRect)CGRectValue {
+    CGRect rect = CGRectZero;
+    if (strcmp(self.objCType, @encode(CGRect)) == 0) {
+        [self getValue:&rect size:sizeof(rect)];
+    }
+    return rect;
+}
+
+- (CGAffineTransform)CGAffineTransformValue {
+    CGAffineTransform transform = CGAffineTransformIdentity;
+    if (strcmp(self.objCType, @encode(CGAffineTransform)) == 0) {
+        [self getValue:&transform size:sizeof(transform)];
+    }
+    return transform;
+}
+
+@end
+
+#endif // TARGET_OS_OSX && !TARGET_OS_MACCATALYST
+EOF
+  # 同时拷贝进 MLKitCommon，随 MLKitCommon.xcframework.zip 一起发布（spec repo 的 MLKitAbseilStubs 依赖这个 zip）
+  mkdir -p "${BUILD_DIR}/MLKitCommon/Shims/UIKit"
+  cp "${BUILD_DIR}/MLKitAbseilStubs/Shims/UIKit/UIKit.h" "${BUILD_DIR}/MLKitCommon/Shims/UIKit/UIKit.h"
+  cp "${BUILD_DIR}/MLKitAbseilStubs/Shims/UIKit/UIKitShim.mm" "${BUILD_DIR}/MLKitCommon/Shims/UIKit/UIKitShim.mm"
 
 
   download_and_extract "MLImage"                    "https://dl.google.com/dl/cpdc/438c904a2516b489/MLImage-1.0.0-beta8.tar.gz"
@@ -912,10 +1345,27 @@ post_install do |installer|
     target.build_configurations.each do |config|
       config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.5'
       config.build_settings.delete 'EXCLUDED_ARCHS[sdk=iphonesimulator*]'
+      # 原生 macOS target 需要：统一 deployment target，允许 macosx 架构
+      config.build_settings['MACOSX_DEPLOYMENT_TARGET'] = '13.0'
+      config.build_settings.delete 'EXCLUDED_ARCHS[sdk=macosx*]'
     end
   end
 end
 PODFILE
+  # 原生 macOS 宿主示例（独立 target）：
+  #   platform :osx, '13.0'
+  #   target 'YourMacApp' do
+  #     use_frameworks! :linkage => :static
+  #     pod 'MLKitAbseilStubs',           :path => './LocalPods/MLKitAbseilStubs'
+  #     pod 'MLKitCommon',                :path => './LocalPods/MLKitCommon'
+  #     pod 'MLImage',                    :path => './LocalPods/MLImage'
+  #     pod 'MLKitVision',                :path => './LocalPods/MLKitVision'
+  #     pod 'MLKitTextRecognitionCommon', :path => './LocalPods/MLKitTextRecognitionCommon'
+  #     pod 'MLKitTextRecognition',       :path => './LocalPods/MLKitTextRecognition'
+  #   end
+  # 说明：macOS 下 MLKit 头文件里的 #import <UIKit/UIKit.h> 由 MLKitAbseilStubs 的 Shims/UIKit/UIKit.h 提供
+  #       （文本头，不注册 UIKit 模块，避免宿主 #if canImport(UIKit) 误判）；宿主 Swift 代码无需 import UIKit，
+  #       用 shim 的 UIImage(cgImage:) 包装 CGImage 即可。
   log "  -> ${BUILD_DIR}/Podfile"
 
   log ""
